@@ -1,4 +1,4 @@
-# Sealed transport design (v5) — DESIGN ONLY, not implemented
+# Sealed transport design (v5) — Python core implemented, rollout pending
 
 STATUS (30 Oct 2026): design document. The v4 wire protocol (mutual-HMAC
 challenge-response + per-frame session MAC, NO payload encryption) is what
@@ -7,6 +7,20 @@ ships. This design is the agreed follow-up; implementing it before the
 build + Python bridge + migration + QEMU re-verification, with no live
 hardware available to test against). Until it ships: trusted home LAN only,
 long random PSK (the bridge warns on both at startup).
+
+IMPLEMENTATION STATUS (23 Nov 2026): the Python core now exists in OpenBridge
+(`src/fabric/sealed.py` + `tests/fabric/test_sealed_v5.py`, 19 tests): the
+handshake and record layer exactly as designed below, with one documented
+deviation — the record nonce is `dir(4) || zeros(12) || counter_be(8)` (24
+bytes), because XChaCha20 needs a 24-byte nonce and the "4+8" in the design is
+12. Primitives are pure-Python (stdlib-only) and were verified byte-for-byte
+against libsodium, `cryptography` and PyCryptodome over 200 random vectors;
+when `cryptography` is installed the bulk AEAD step uses it automatically
+(same wire bytes; pure Python seals ~0.5 MiB/s, fine for control traffic).
+Still missing before the design is declared done: the C agent side
+(Monocypher), bridge negotiation (`--require-sealed`, dual-stack channel
+reporting), rotation timers, and the whole §Test plan on live links. v4 stays
+the shipping transport until then.
 
 ## Threat model
 
