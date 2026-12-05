@@ -9,6 +9,18 @@
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "hal/usb_serial_jtag_ll.h"
+#include "soc/usb_serial_jtag_struct.h"
+
+/* GPIO19/20 are also the ESP32-S3 native USB D-/D+. While the USB
+ * Serial/JTAG PHY owns the pads, UART1 routed there never reaches the
+ * wireless-module header, so release the pads and the D+ pull-up first. */
+static void wm_release_usb_pads(void)
+{
+    usb_serial_jtag_ll_phy_enable_pad(false);
+    USB_SERIAL_JTAG.conf0.dp_pullup = 0;
+    USB_SERIAL_JTAG.conf0.pad_pull_override = 1;
+}
 
 #define WM_PROBE_UART       UART_NUM_1
 #define WM_PROBE_RX_BUF_SZ  1024
@@ -174,6 +186,7 @@ static int probe_one(const wm_probe_cfg_t *cfg, wm_probe_res_t *out) {
     if (uart_param_config(WM_PROBE_UART, &ucfg) != ESP_OK) {
         goto cleanup;
     }
+    wm_release_usb_pads();
     if (uart_set_pin(WM_PROBE_UART, cfg->tx, cfg->rx,
                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
         goto cleanup;
@@ -296,4 +309,137 @@ int wm_probe_handle_rpc(void *ctx, const char *method, const char *req_json,
     }
 
     return 1;
+}
+
+static int s_pt_baud = 0;
+static bool s_pt_swap = false; /* true: S3 TX on GPIO19, RX on GPIO20 */
+
+static int parse_baud_param(const char *req_json, int *out_baud) {
+    *out_baud = 115200;
+    if (!req_json) {
+        return 0;
+    }
+
+    const char *p = strstr(req_json, "\"baud\"");
+    if (!p) {
+        return 0;
+    }
+    p += 6;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        ++p;
+    }
+    if (*p != ':') {
+        return -1;
+    }
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        ++p;
+    }
+    if (*p < '0' || *p > '9') {
+        return -1;
+    }
+
+    long long val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (val <= 10000000LL) {
+            val = val * 10 + (*p - '0');
+        }
+        ++p;
+    }
+    if (*p != '\0' && *p != ',' && *p != '}' && *p != ']' &&
+        *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        return -1;
+    }
+    if (val < 9600 || val > 921600) {
+        return -1;
+    }
+
+    *out_baud = (int)val;
+    return 0;
+}
+
+int wm_passthrough_handle_rpc(void *ctx, const char *method, const char *req_json,
+                              char *result_json, size_t cap) {
+    (void)ctx;
+
+    if (!method || strcmp(method, "wm.passthrough") != 0) {
+        return 0;
+    }
+    if (!result_json || cap < 2) {
+        return -1;
+    }
+
+    int baud = 115200;
+    if (parse_baud_param(req_json, &baud) != 0) {
+        return -1;
+    }
+
+    bool swap = req_json && (strstr(req_json, "\"swap\":true") ||
+                             strstr(req_json, "\"swap\": true"));
+    int w = snprintf(result_json, cap,
+                     "{\"ok\":true,\"baud\":%d,\"tx\":%d,\"rx\":%d,"
+                     "\"note\":\"panel switches to passthrough after this reply; reset the panel to leave\"}",
+                     baud, swap ? 19 : 20, swap ? 20 : 19);
+    if (w < 0 || (size_t)w >= cap) {
+        return -1;
+    }
+
+    s_pt_swap = swap;
+    s_pt_baud = baud;
+    return 1;
+}
+
+int wm_passthrough_pending(void) {
+    return s_pt_baud;
+}
+
+void wm_passthrough_run(int baud) {
+    static uint8_t s_pt_buf_0to1[256];
+    static uint8_t s_pt_buf_1to0[256];
+
+    if (baud < 9600 || baud > 921600) {
+        baud = 115200;
+    }
+
+    (void)uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(200));
+    (void)uart_set_baudrate(UART_NUM_0, (uint32_t)baud);
+
+    if (uart_is_driver_installed(UART_NUM_1)) {
+        (void)uart_driver_delete(UART_NUM_1);
+    }
+    (void)uart_driver_install(UART_NUM_1, 2048, 2048, 0, NULL, 0);
+
+    uart_config_t ucfg = {
+        .baud_rate = baud,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .rx_flow_ctrl_thresh = 0,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    (void)uart_param_config(UART_NUM_1, &ucfg);
+    wm_release_usb_pads();
+    (void)uart_set_pin(UART_NUM_1, s_pt_swap ? 19 : 20, s_pt_swap ? 20 : 19, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    (void)uart_flush_input(UART_NUM_0);
+    (void)uart_flush_input(UART_NUM_1);
+
+    for (;;) {
+        int n0 = uart_read_bytes(UART_NUM_0, s_pt_buf_0to1,
+                                 (uint32_t)sizeof(s_pt_buf_0to1), (TickType_t)1);
+        if (n0 > 0) {
+            (void)uart_write_bytes(UART_NUM_1, s_pt_buf_0to1, (size_t)n0);
+        }
+
+        int n1 = uart_read_bytes(UART_NUM_1, s_pt_buf_1to0,
+                                 (uint32_t)sizeof(s_pt_buf_1to0), (TickType_t)1);
+        if (n1 > 0) {
+            (void)uart_write_bytes(UART_NUM_0, s_pt_buf_1to0, (size_t)n1);
+        }
+
+        if (n0 <= 0 && n1 <= 0) {
+            vTaskDelay(1);
+        }
+    }
 }

@@ -59,11 +59,24 @@ next marker after a link drop instead of exiting.
 | `panel.poll` | none | `{"events":[{id,seq,ms}]}` (taps since the last poll; 32 kept, `"dropped":true` if more) |
 | `panel.status` | `text` (64 characters max) | `{"ok":true}` |
 | `wm.probe` | none | Diagnostic for the wireless-module header (ESP32-H2 / C6): listens and sends an OpenThread CLI line and a Spinel request on GPIO19/20 at 115200 and 460800 baud, returns byte counts, the first bytes and a verdict (`spinel`, `cli`, `bytes`, `silent`). Takes about 6 s; the panel does not answer other calls meanwhile. |
+| `wm.passthrough` | `baud` (9600 to 921600, default 115200), `swap` (bool, default false) | `{"ok":true,"baud":n,"tx":20,"rx":19,...}`. After the reply the panel stops serving OpenBridge and relays UART0 (the USB serial port) to UART1 on GPIO19/20 (`swap` puts TX on 19 and RX on 20), so a PC tool can talk to the wireless module directly. Reset the panel to leave. |
 
 Tile ids are 1 to 24 characters from `a-z 0-9 _ -`, labels 24 characters, states 16. A tile whose state
 is `on` is drawn in the accent colour. `sys.ping`, `sys.diag` and the restricted `exec.run` allowlist of
 the shared core still work. Params must be sent inside `params` (the OpenBridge `CrowPanel` adapter does
 this), because a tile `id` at the top level would collide with the JSON-RPC request id.
+
+## Wireless-module header
+
+GPIO19/20 are also the ESP32-S3 native USB pins. The board's USB-C goes to the CH340K, not to the native
+USB, so the firmware turns the USB Serial/JTAG peripheral off (`sdkconfig.defaults`) and releases its pads
+before routing UART1 there.
+
+The header is only connected when the function switch K1 is on `01` (S1 off, S0 on); with both off
+GPIO19/20 go to the on-board microphone. On the board used for testing, setting either switch to ON
+cut the 3.3 V rail (screen and LEDs off, ESP32-S3 silent), with or without a module fitted. The Elecrow
+schematics (V1.0 to V1.3) show K1 only pulling SEL0/SEL1 up to 3.3 V against 10 kOhm pull-downs, so this
+looks like a fault on that board, not a design or firmware behaviour; it is reported, not worked around.
 
 ## Status
 

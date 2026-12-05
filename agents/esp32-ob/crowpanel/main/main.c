@@ -285,6 +285,9 @@ static int ext_dispatch(void *ctx, const char *method, const char *req_json,
     if (method && strcmp(method, "wm.probe") == 0) {
         return wm_probe_handle_rpc(ctx, method, req_json, result_json, cap);
     }
+    if (method && strcmp(method, "wm.passthrough") == 0) {
+        return wm_passthrough_handle_rpc(ctx, method, req_json, result_json, cap);
+    }
     return panel_ui_handle_rpc(ctx, method, req_json, result_json, cap);
 }
 
@@ -359,6 +362,11 @@ static void proto_task(void *arg) {
         for (;;) {
             if (ob_serve(&g_agent, 1) < 0) {
                 break;
+            }
+            int pt_baud = wm_passthrough_pending();
+            if (pt_baud != 0) {
+                panel_ui_set_status_text("Wireless module passthrough - reset the panel to leave");
+                wm_passthrough_run(pt_baud);
             }
         }
 
