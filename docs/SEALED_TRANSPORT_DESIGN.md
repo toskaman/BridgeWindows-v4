@@ -1,4 +1,4 @@
-# Sealed transport design (v5) — Python core implemented, rollout pending
+# Sealed transport design (v5): C core, Linux agent and bridge implemented; Windows agent pending
 
 STATUS (30 Oct 2026): design document. The v4 wire protocol (mutual-HMAC
 challenge-response + per-frame session MAC, NO payload encryption) is what
@@ -21,6 +21,41 @@ Still missing before the design is declared done: the C agent side
 (Monocypher), bridge negotiation (`--require-sealed`, dual-stack channel
 reporting), rotation timers, and the whole §Test plan on live links. v4 stays
 the shipping transport until then.
+
+IMPLEMENTATION STATUS (5 Dec 2026):
+
+- C core: `sealed_v5.c` / `sealed_v5.h` on Monocypher 4.0.2 (vendored in
+  `third_party/monocypher`, CC0/BSD-2). Same wire bytes as the Python core:
+  `tests/test_sealed_v5.c` replays vectors generated from OpenBridge
+  `src/fabric/sealed.py` (`tests/sealed_v5_vectors.{h,json}`), plus RFC 5869,
+  RFC 7748, RFC 4231 and SHA-256 checks; 39/39 on MinGW x64 and i686, and
+  under ASan/UBSan on Linux. A ctypes cross-check ran 300 random handshakes
+  and records in both roles against the Python core: identical bytes,
+  tampered and replayed records refused.
+- PSK: the v5 key is `HKDF-SHA256(ikm = the existing PSK string, salt = empty,
+  info = "ob-v5-psk-v1")`, so nothing changes in how the PSK is configured.
+- Negotiation (dual-stack, as in Migration below): the agent's `agent.hello`
+  carries `"sealed":"v5"`; the master answers `"channel":"sealed"|"plain"` in
+  `auth.confirm`; then three JSON frames (`sealed.hello`, `sealed.answer`,
+  `sealed.finish`) carry msg1/msg2/msg3 in hex, and every later frame is a
+  sealed record (u32 length + counter + ciphertext + tag). Raw binary chunks
+  are refused on a sealed link. `--require-sealed` (or
+  `OPENBRIDGE_REQUIRE_SEALED=1`) on either side refuses a plain peer.
+- Linux agent (`agent_linux.c`), bridge (`bridge_mcp.py`, `bridge_daemon.py`,
+  with `channel` in the agent list) and the OpenBridge master
+  (`src/adapters/windows_bridge.py`) implement it. Live tests on loopback
+  with the real C agent: sealed sys.ping/sys.diag/proc.list; a capture of the
+  sealed link contains none of the method names or results (the plain v4
+  control capture does); one flipped byte drops the link; an old v4 agent
+  gets `plain`, or is refused by a `--require-sealed` master; a new agent with
+  `--require-sealed` refuses an old master.
+- Not done yet: the Windows agent (`agent.c`, including AGENT_LEGACY_XP), the
+  ESP32 agents, the XP/Win7 QEMU re-proof and the 24 h soak. Session-id
+  receipts in RPC replies are not implemented.
+- Known gap against "no silent downgrade": the `sealed` offer in the hello is
+  not covered by a MAC, so an active attacker who strips it gets a plain v4
+  link (still authenticated, not encrypted). Only `--require-sealed` on either
+  side closes this. Turn it on once every agent shows `channel: sealed`.
 
 ## Threat model
 

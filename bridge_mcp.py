@@ -26,6 +26,15 @@ import collections
 from contextvars import ContextVar
 from typing import Dict, Any, Optional, List
 
+import sealed_v5
+
+
+def _psk_from_token(token: str) -> bytes:
+    fn = getattr(sealed_v5, 'psk_from_token', None) or getattr(sealed_v5, 'sv5_psk_from_token', None)
+    if callable(fn):
+        return fn(token)
+    return hashlib.sha256(token.encode('utf-8')).digest()
+
 DEFAULT_LISTEN_HOST = "0.0.0.0"
 DEFAULT_LISTEN_PORT = 9876
 PROTOCOL_VERSION = "4.0.0"
@@ -100,12 +109,16 @@ def compute_sha256(filepath: str) -> str:
 class _AgentSession:
     """One mutually-authenticated agent connection. All mutable per-agent state lives here."""
 
-    def __init__(self, agent_id: str, sock: socket.socket, addr, info: Dict[str, Any], sesskey: bytes):
+    def __init__(self, agent_id: str, sock: socket.socket, addr, info: Dict[str, Any], sesskey: bytes,
+                 sealed=None):
         self.agent_id = agent_id
         self.sock = sock
         self.addr = addr
         self.info = info
         self.sesskey = sesskey
+        self.sealed = sealed
+        self.channel = 'sealed' if sealed else 'plain'
+        self.sealed_since = time.monotonic()
         self.send_lock = threading.Lock()
         self.pending_requests: Dict[int, threading.Event] = {}
         self.pending_responses: Dict[int, Dict[str, Any]] = {}
@@ -119,12 +132,14 @@ class _AgentSession:
 class RemoteAgentBridge:
     def __init__(self, host: str = DEFAULT_LISTEN_HOST, port: int = DEFAULT_LISTEN_PORT,
                  token: Optional[str] = None, max_agents: int = MAX_AGENTS_DEFAULT,
-                 handshake_timeout: float = HANDSHAKE_TIMEOUT):
+                 handshake_timeout: float = HANDSHAKE_TIMEOUT,
+                 require_sealed: bool = False):
         self.host = host
         self.port = port
         self.token = token
         self.max_agents = max_agents
         self.handshake_timeout = handshake_timeout
+        self.require_sealed = require_sealed
         self.server_sock: Optional[socket.socket] = None
         self.agents: Dict[str, _AgentSession] = {}
         self.lock = threading.Lock()
@@ -235,9 +250,26 @@ class RemoteAgentBridge:
         return data
 
     @classmethod
-    def _send_plain_error(cls, sock: socket.socket, message: str):
+    def _recv_record(cls, sock: socket.socket) -> bytes:
+        header = cls._recv_exact(sock, 4)
+        if not header:
+            raise ConnectionError('closed during record header')
+        (length,) = struct.unpack('!I', header)
+        if header[0] == 0xBF or length < 24 or length > MAX_FRAME_SIZE:
+            raise ValueError(f'bad record length {length}')
+        record = cls._recv_exact(sock, length)
+        if not record:
+            raise ConnectionError('closed during record payload')
+        return record
+
+    @staticmethod
+    def _is_lower_hex(val: Any, length: int) -> bool:
+        return isinstance(val, str) and len(val) == length and all(c in '0123456789abcdef' for c in val)
+
+    @classmethod
+    def _send_plain_error(cls, sock: socket.socket, message: str, code: int = -32000):
         try:
-            cls._send_frame(sock, {'jsonrpc': '2.0', 'error': {'code': -32000, 'message': message}})
+            cls._send_frame(sock, {'jsonrpc': '2.0', 'error': {'code': code, 'message': message}})
         except OSError:
             pass
 
@@ -258,6 +290,10 @@ class RemoteAgentBridge:
             agent_nonce = params.get('agent_nonce') if isinstance(params, dict) else None
             if not isinstance(params, dict) or 'token' in params or not _valid_agent_id(agent_id) or not _is_hex(agent_nonce, 32):
                 self._send_plain_error(sock, 'auth.required: v4 hello with agent_id + agent_nonce (no token on wire)')
+                return
+            offer = params.get('sealed') == 'v5'
+            if self.require_sealed and not offer:
+                self._send_plain_error(sock, 'sealed channel required', code=-32001)
                 return
             with self.lock:
                 if len(self.agents) >= self.max_agents:
@@ -293,39 +329,82 @@ class RemoteAgentBridge:
                 self._send_plain_error(sock, 'auth.failed')
                 return
             self._send_frame(sock, {'jsonrpc': '2.0', 'method': 'auth.confirm',
-                                    'params': {'hmac': _hmac_hex(psk, master_nonce, agent_nonce, agent_id)}})
+                                    'params': {'hmac': _hmac_hex(psk, master_nonce, agent_nonce, agent_id),
+                                               'channel': 'sealed' if offer else 'plain'}})
+            sealed_sess = None
+            if offer:
+                try:
+                    s_hello = self._recv_frame(sock)
+                    sp = s_hello.get('params') if isinstance(s_hello, dict) and s_hello.get('method') == 'sealed.hello' else None
+                    m1_hex = sp.get('m') if isinstance(sp, dict) else None
+                    if not self._is_lower_hex(m1_hex, 96):
+                        raise ValueError('bad sealed.hello')
+                    psk32 = _psk_from_token(self.token)
+                    agent_id_bytes = agent_id.encode('ascii')
+                    st, msg2 = sealed_v5.answer_b(psk32, agent_id_bytes, bytes.fromhex(m1_hex))
+                    self._send_frame(sock, {'jsonrpc': '2.0', 'method': 'sealed.answer',
+                                            'params': {'m': msg2.hex()}})
+                    s_finish = self._recv_frame(sock)
+                    fp = s_finish.get('params') if isinstance(s_finish, dict) and s_finish.get('method') == 'sealed.finish' else None
+                    m3_hex = fp.get('m') if isinstance(fp, dict) else None
+                    if not self._is_lower_hex(m3_hex, 64):
+                        raise ValueError('bad sealed.finish')
+                    sealed_sess = sealed_v5.finish_b(psk32, agent_id_bytes, st, bytes.fromhex(m3_hex))
+                except Exception:
+                    sys.stderr.write(f"[BridgeServer] Agent '{agent_id}': sealed handshake failed\n")
+                    sys.stderr.flush()
+                    return
             sesskey = hashlib.sha256(psk + agent_nonce.encode() + master_nonce.encode()).digest()
+            channel = 'sealed' if sealed_sess else 'plain'
             info = {'version': params.get('version'), 'arch': params.get('arch'), 'os': params.get('os'),
-                    'pid': params.get('pid')}
-            session = _AgentSession(agent_id, sock, addr, info, sesskey)
+                    'pid': params.get('pid'), 'channel': channel}
+            session = _AgentSession(agent_id, sock, addr, info, sesskey, sealed=sealed_sess)
             with self.lock:
                 if len(self.agents) >= self.max_agents or (agent_id in self.agents and self.agents[agent_id].alive):
                     session = None
-                    self._send_plain_error(sock, 'registration lost the race; retry')
+                    if not sealed_sess:
+                        self._send_plain_error(sock, 'registration lost the race; retry')
                     return
                 self.agents[agent_id] = session
                 self.connected_event.set()
-            sys.stderr.write(f"[BridgeServer] Agent '{agent_id}' authenticated from {addr}\n")
+            sys.stderr.write(f"[BridgeServer] Agent '{agent_id}' authenticated from {addr} channel={session.channel}\n")
             sys.stderr.flush()
             sock.settimeout(None)
             while self.running and session.alive:
-                try:
-                    frame = self._recv_frame(sock)
-                except (ConnectionError, ValueError, OSError):
-                    break
-                body_b64 = frame.get('body_b64') if isinstance(frame, dict) and frame.get('v') == 4 else None
-                mac = frame.get('mac') if isinstance(frame, dict) else None
-                if not isinstance(body_b64, str) or not _is_hex(mac, 64) or not hmac.compare_digest(
-                        hmac.new(sesskey, body_b64.encode('ascii'), hashlib.sha256).hexdigest(), mac):
-                    sys.stderr.write(f"[BridgeServer] Agent '{agent_id}': bad session MAC, dropping\n")
-                    sys.stderr.flush()
-                    break
-                try:
-                    data = json.loads(base64.b64decode(body_b64, validate=True).decode('utf-8'))
-                except (ValueError, UnicodeDecodeError):
-                    break
-                if not isinstance(data, dict):
-                    break
+                if session.sealed:
+                    try:
+                        record = self._recv_record(sock)
+                    except (ConnectionError, ValueError, OSError):
+                        break
+                    try:
+                        plaintext = session.sealed.open(record)
+                        data = json.loads(plaintext.decode('utf-8'))
+                    except (sealed_v5.SealedError, ValueError, UnicodeDecodeError):
+                        sys.stderr.write(f"[BridgeServer] Agent '{agent_id}': sealed record rejected\n")
+                        sys.stderr.flush()
+                        break
+                    if not isinstance(data, dict):
+                        sys.stderr.write(f"[BridgeServer] Agent '{agent_id}': sealed record rejected\n")
+                        sys.stderr.flush()
+                        break
+                else:
+                    try:
+                        frame = self._recv_frame(sock)
+                    except (ConnectionError, ValueError, OSError):
+                        break
+                    body_b64 = frame.get('body_b64') if isinstance(frame, dict) and frame.get('v') == 4 else None
+                    mac = frame.get('mac') if isinstance(frame, dict) else None
+                    if not isinstance(body_b64, str) or not _is_hex(mac, 64) or not hmac.compare_digest(
+                            hmac.new(sesskey, body_b64.encode('ascii'), hashlib.sha256).hexdigest(), mac):
+                        sys.stderr.write(f"[BridgeServer] Agent '{agent_id}': bad session MAC, dropping\n")
+                        sys.stderr.flush()
+                        break
+                    try:
+                        data = json.loads(base64.b64decode(body_b64, validate=True).decode('utf-8'))
+                    except (ValueError, UnicodeDecodeError):
+                        break
+                    if not isinstance(data, dict):
+                        break
                 session.last_seen = time.time()
                 req_id = data.get('id')
                 if req_id in session.pending_requests:
@@ -337,6 +416,12 @@ class RemoteAgentBridge:
                         session.notifications.append({'ts': time.time(), 'method': data['method'], 'params': params})
                         sys.stderr.write(f"[BridgeServer] Agent '{agent_id}' notification: {data['method']}\n")
                         sys.stderr.flush()
+                if session.sealed and (
+                        time.monotonic() - session.sealed_since >= 86400
+                        or (session.sealed.bytes_sent + session.sealed.bytes_received) >= (1 << 30)):
+                    sys.stderr.write(f"[BridgeServer] Agent '{agent_id}': sealed session rotation\n")
+                    sys.stderr.flush()
+                    break
         except (ConnectionError, ValueError, OSError, KeyError):
             pass
         except Exception as e:
@@ -415,7 +500,7 @@ class RemoteAgentBridge:
         with self.lock:
             return [{'agent_id': s.agent_id, 'addr': f'{s.addr[0]}:{s.addr[1]}' if s.addr else 'unknown',
                      'version': s.info.get('version'), 'arch': s.info.get('arch'), 'os': s.info.get('os'),
-                     'pid': s.info.get('pid'),
+                     'pid': s.info.get('pid'), 'channel': s.channel,
                      'connected_at': s.connected_at, 'last_seen': s.last_seen} for s in self.agents.values() if s.alive]
 
     def remove_agent(self, agent_id: str) -> bool:
@@ -460,15 +545,24 @@ class RemoteAgentBridge:
             req_obj["params"] = params
 
         inner = json.dumps(req_obj, sort_keys=True, separators=(',', ':')).encode('utf-8')
-        body_b64 = base64.b64encode(inner).decode('ascii')
-        envelope = {'v': 4, 'body_b64': body_b64,
-                    'mac': hmac.new(sess.sesskey, body_b64.encode('ascii'), hashlib.sha256).hexdigest()}
-        with sess.send_lock:
-            try:
-                self._send_frame(sess.sock, envelope)
-            except Exception as e:
-                sess.pending_requests.pop(req_id, None)
-                return {"error": {"code": -32002, "message": f"Socket send error: {e}"}}
+        if sess.sealed:
+            with sess.send_lock:
+                try:
+                    record = sess.sealed.seal(inner)
+                    sess.sock.sendall(struct.pack('!I', len(record)) + record)
+                except Exception as e:
+                    sess.pending_requests.pop(req_id, None)
+                    return {"error": {"code": -32002, "message": f"Socket send error: {e}"}}
+        else:
+            body_b64 = base64.b64encode(inner).decode('ascii')
+            envelope = {'v': 4, 'body_b64': body_b64,
+                        'mac': hmac.new(sess.sesskey, body_b64.encode('ascii'), hashlib.sha256).hexdigest()}
+            with sess.send_lock:
+                try:
+                    self._send_frame(sess.sock, envelope)
+                except Exception as e:
+                    sess.pending_requests.pop(req_id, None)
+                    return {"error": {"code": -32002, "message": f"Socket send error: {e}"}}
 
         signaled = event.wait(timeout)
         sess.pending_requests.pop(req_id, None)
@@ -1490,6 +1584,8 @@ def main():
     parser.add_argument("--port", type=int, default=DEFAULT_LISTEN_PORT, help="TCP listen port for agent connection")
     parser.add_argument("--token", default=None, help="Pre-shared key (or OPENBRIDGE_PSK env). Required; never printed.")
     parser.add_argument("--max-agents", type=int, default=MAX_AGENTS_DEFAULT, help="Max simultaneous agents")
+    parser.add_argument("--require-sealed", action="store_true",
+                        help="Require v5 sealed channel (or OPENBRIDGE_REQUIRE_SEALED=1 env)")
     args = parser.parse_args()
 
     token = args.token or os.environ.get("OPENBRIDGE_PSK")
@@ -1499,6 +1595,7 @@ def main():
     bridge.port = args.port
     bridge.token = token
     bridge.max_agents = max(1, args.max_agents)
+    bridge.require_sealed = bool(args.require_sealed or os.environ.get("OPENBRIDGE_REQUIRE_SEALED") == "1")
     bridge.start_server()
 
     # Read MCP JSON-RPC requests from stdin line by line
