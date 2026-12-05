@@ -1,4 +1,4 @@
-# Sealed transport design (v5): C core, Linux agent and bridge implemented; Windows agent pending
+# Sealed transport design (v5): implemented in the C core, Linux and Windows agents and the bridge
 
 STATUS (30 Oct 2026): design document. The v4 wire protocol (mutual-HMAC
 challenge-response + per-frame session MAC, NO payload encryption) is what
@@ -41,17 +41,21 @@ IMPLEMENTATION STATUS (5 Dec 2026):
   sealed record (u32 length + counter + ciphertext + tag). Raw binary chunks
   are refused on a sealed link. `--require-sealed` (or
   `OPENBRIDGE_REQUIRE_SEALED=1`) on either side refuses a plain peer.
-- Linux agent (`agent_linux.c`), bridge (`bridge_mcp.py`, `bridge_daemon.py`,
-  with `channel` in the agent list) and the OpenBridge master
-  (`src/adapters/windows_bridge.py`) implement it. Live tests on loopback
-  with the real C agent: sealed sys.ping/sys.diag/proc.list; a capture of the
-  sealed link contains none of the method names or results (the plain v4
-  control capture does); one flipped byte drops the link; an old v4 agent
-  gets `plain`, or is refused by a `--require-sealed` master; a new agent with
-  `--require-sealed` refuses an old master.
-- Not done yet: the Windows agent (`agent.c`, including AGENT_LEGACY_XP), the
-  ESP32 agents, the XP/Win7 QEMU re-proof and the 24 h soak. Session-id
-  receipts in RPC replies are not implemented.
+- Linux agent (`agent_linux.c`), Windows agent (`agent.c`, including the
+  AGENT_LEGACY_XP build: CryptGenRandom for keys, no fallback), bridge
+  (`bridge_mcp.py`, `bridge_daemon.py`, with `channel` in the agent list) and
+  the OpenBridge master (`src/adapters/windows_bridge.py`) implement it.
+  Live tests on loopback with the real agents: sealed sys.ping, sys.diag and
+  proc.list; a capture of the sealed link contains none of the method names
+  or results (the plain v4 control capture does); one flipped byte drops the
+  link; an old v4 agent gets `plain`, or is refused by a `--require-sealed`
+  master; a new agent with `--require-sealed` refuses an old master. On
+  Windows 11 (5 Dec) the x64, x86 and XP-toolchain builds each passed
+  `--selftest`, sealed RPCs, the capture check, a `--require-sealed` master
+  and the tamper check.
+- Not done yet: the ESP32 agents, the XP/Win7 QEMU re-proof of the legacy
+  build on its real target OS, and the 24 h soak. Session-id receipts in RPC
+  replies are not implemented.
 - Known gap against "no silent downgrade": the `sealed` offer in the hello is
   not covered by a MAC, so an active attacker who strips it gets a plain v4
   link (still authenticated, not encrypted). Only `--require-sealed` on either
