@@ -14,7 +14,7 @@ set WINDRES32="%USERPROFILE%\scoop\apps\mingw-winlibs\current\bin\windres.exe"
 set GCC64="%USERPROFILE%\scoop\apps\gcc\current\bin\gcc.exe"
 set WINDRES64="%USERPROFILE%\scoop\apps\gcc\current\bin\windres.exe"
 
-set COMMON_SRCS=agent.c gui.c
+set COMMON_SRCS=-Ithird_party/monocypher agent.c gui.c sealed_v5.c third_party/monocypher/monocypher.c
 set COMMON_LIBS=-lws2_32 -ladvapi32 -luser32 -lgdi32 -lpsapi -lbcrypt -lcomctl32 -lshell32
 :: GUI subsystem: no console window; the status window has a Show console button.
 :: --headless still attaches/allocates a console at runtime.

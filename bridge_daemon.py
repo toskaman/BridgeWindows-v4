@@ -89,6 +89,7 @@ def main():
     bridge_mcp.bridge.host = HOST
     bridge_mcp.bridge.port = AGENT_PORT
     bridge_mcp.bridge.token = TOKEN
+    bridge_mcp.bridge.require_sealed = os.environ.get('OPENBRIDGE_REQUIRE_SEALED') == '1'
     bridge_mcp.bridge.start_server()
 
     server = ThreadingHTTPServer(("127.0.0.1", DAEMON_PORT), DaemonHandler)

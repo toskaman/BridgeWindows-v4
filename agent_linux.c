@@ -50,6 +50,7 @@
 
 #include "protocol.h"
 #include "orb_hud.h"
+#include "sealed_v5.h"
 #include <termios.h>
 
 /* =========================================================================
@@ -100,6 +101,10 @@ static char g_psk_token[256] = "";  /* required: --token or BRIDGE_PSK env; neve
 static char g_agent_id[64] = "";    /* required: --agent-id or sanitized hostname */
 static unsigned char g_sesskey[32]; /* per-connection session key, derived at handshake */
 static bool g_have_sess = false;
+static sv5_session g_sv5;
+static bool g_sealed = false;
+static bool g_require_sealed = false;
+static uint64_t g_sealed_start_ms = 0;
 static volatile int g_running = 1;
 static pid_t g_upgraded_from_pid = 0;
 static uint64_t g_rpc_calls_total = 0;
@@ -475,6 +480,28 @@ static void sha256_raw(const unsigned char *data, size_t len, unsigned char out[
     sha256_init(&ctx);
     sha256_update(&ctx, data, len);
     sha256_final(&ctx, out);
+}
+
+/* Read n CSPRNG bytes from /dev/urandom fully; fail closed on any error. */
+static bool rand_bytes(unsigned char *out, size_t n) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, out + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (r == 0) {
+            close(fd);
+            return false;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    return true;
 }
 
 /* 16 random bytes as 32 hex chars. /dev/urandom with a pid/time fallback. */
@@ -2541,6 +2568,22 @@ static bool send_frame(int s, const char *json_str) {
 
 /* v4 reply path: {"v":4,"body_b64":...,"mac":HMAC(sesskey, body_b64)}. */
 static bool send_envelope(int s, const char *inner_json) {
+    if (g_sealed) {
+        size_t pt_len = strlen(inner_json);
+        if (pt_len > SV5_MAX_PLAINTEXT || pt_len + SV5_OVERHEAD > MAX_FRAME_SIZE) return false;
+        size_t rec_len = pt_len + SV5_OVERHEAD;
+        uint8_t *rec = (uint8_t *)malloc(rec_len);
+        if (!rec) return false;
+        uint32_t net_len = htonl((uint32_t)rec_len);
+        pthread_mutex_lock(&g_send_lock);
+        bool ok = g_sealed
+            && (sv5_seal(&g_sv5, (const uint8_t *)inner_json, pt_len, rec) == 0)
+            && send_all(s, (const char *)&net_len, 4)
+            && send_all(s, (const char *)rec, rec_len);
+        pthread_mutex_unlock(&g_send_lock);
+        free(rec);
+        return ok;
+    }
     size_t b64_len = 0;
     char *b64 = b64_encode((const unsigned char *)inner_json, strlen(inner_json), &b64_len);
     if (!b64) return false;
@@ -2911,6 +2954,31 @@ static bool is_hex_str(const char *s, size_t len) {
     return s[len] == '\0';
 }
 
+static void sv5_memzero(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+static void bytes_to_hex(const uint8_t *in, size_t n, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2]     = hex[(in[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hex[in[i] & 0x0f];
+    }
+    out[n * 2] = '\0';
+}
+
+static bool hex_to_bytes(const char *hex, uint8_t *out, size_t out_len) {
+    if (!is_hex_str(hex, out_len * 2)) return false;
+    for (size_t i = 0; i < out_len; i++) {
+        char hi = hex[i * 2], lo = hex[i * 2 + 1];
+        uint8_t h = (uint8_t)((hi <= '9') ? (hi - '0') : (hi - 'a' + 10));
+        uint8_t l = (uint8_t)((lo <= '9') ? (lo - '0') : (lo - 'a' + 10));
+        out[i] = (uint8_t)((h << 4) | l);
+    }
+    return true;
+}
+
 static bool do_handshake(int sock) {
     char agent_nonce[33];
     if (!gen_hex_nonce(agent_nonce)) return false;
@@ -2918,8 +2986,10 @@ static bool do_handshake(int sock) {
     snprintf(hello, sizeof(hello),
              "{\"jsonrpc\":\"2.0\",\"method\":\"agent.hello\",\"params\":{"
              "\"version\":\"" BRIDGE_PROTOCOL_VERSION "\",\"arch\":\"" AGENT_ARCH "\","
-             "\"os\":\"" AGENT_OS "\",\"pid\":%lu,\"agent_id\":\"%s\",\"agent_nonce\":\"%s\"}}",
-             (unsigned long)getpid(), g_agent_id, agent_nonce);
+             "\"os\":\"" AGENT_OS "\",\"pid\":%lu,\"agent_id\":\"%s\",\"agent_nonce\":\"%s\","
+             "\"sealed\":\"v5\"%s}}",
+             (unsigned long)getpid(), g_agent_id, agent_nonce,
+             g_require_sealed ? ",\"enc_required\":true" : "");
     if (!send_frame(sock, hello)) return false;
     hud_flow_push(1, "agent.hello", strlen(hello));
 
@@ -2956,6 +3026,8 @@ static bool do_handshake(int sock) {
     if (!cf) { free(master_nonce); return false; }
     char *cf_method = json_get_string(cf, "method");
     char *peer_h = json_get_string(cf, "hmac");
+    const char *cf_params = json_find_key(cf, "params");
+    char *channel = cf_params ? json_get_string(cf_params, "channel") : NULL;
     char rab2[32 + 32 + 64 + 1], expect[65];
     snprintf(rab2, sizeof(rab2), "%s%s%s", master_nonce, agent_nonce, g_agent_id);
     ok = cf_method && strcmp(cf_method, "auth.confirm") == 0 && is_hex_str(peer_h, 64)
@@ -2965,7 +3037,87 @@ static bool do_handshake(int sock) {
     free(cf_method);
     free(peer_h);
     free(cf);
-    if (!ok) { free(master_nonce); return false; }
+    if (!ok) { free(channel); free(master_nonce); return false; }
+
+    bool is_sealed = (channel && strcmp(channel, "sealed") == 0);
+    free(channel);
+    if (is_sealed) {
+        free(master_nonce);
+        uint8_t na[16], ea[32], psk32[32];
+        uint8_t msg1[SV5_MSG1_LEN], msg2[SV5_MSG2_LEN], msg3[SV5_MSG3_LEN];
+        sv5_init_state st;
+        memset(na, 0, sizeof(na));
+        memset(ea, 0, sizeof(ea));
+        memset(psk32, 0, sizeof(psk32));
+        memset(&st, 0, sizeof(st));
+        bool sh_ok = false;
+
+        do {
+            if (!rand_bytes(na, sizeof(na)) || !rand_bytes(ea, sizeof(ea))) break;
+            sv5_psk_from_token(g_psk_token, psk32);
+            if (sv5_hello_a(psk32, na, ea, &st, msg1) != 0) break;
+
+            char m1_hex[SV5_MSG1_LEN * 2 + 1];
+            bytes_to_hex(msg1, SV5_MSG1_LEN, m1_hex);
+            char sframe[256];
+            snprintf(sframe, sizeof(sframe),
+                     "{\"jsonrpc\":\"2.0\",\"method\":\"sealed.hello\",\"params\":{\"m\":\"%s\"}}",
+                     m1_hex);
+            if (!send_frame(sock, sframe)) break;
+            hud_flow_push(1, "sealed.hello", strlen(sframe));
+
+            char *ans = recv_frame(sock);
+            if (!ans) break;
+            hud_flow_push(0, "sealed.answer", strlen(ans));
+            char *ans_method = json_get_string(ans, "method");
+            const char *ans_params = json_find_key(ans, "params");
+            char *m2_hex = ans_params ? json_get_string(ans_params, "m") : NULL;
+            bool ans_ok = ans_method && strcmp(ans_method, "sealed.answer") == 0
+                && hex_to_bytes(m2_hex, msg2, SV5_MSG2_LEN);
+            free(ans_method);
+            free(m2_hex);
+            free(ans);
+            if (!ans_ok) break;
+
+            if (sv5_finish_a(psk32, (const uint8_t *)g_agent_id, strlen(g_agent_id),
+                             &st, msg2, &g_sv5, msg3) != 0) break;
+
+            char m3_hex[SV5_MSG3_LEN * 2 + 1];
+            bytes_to_hex(msg3, SV5_MSG3_LEN, m3_hex);
+            snprintf(sframe, sizeof(sframe),
+                     "{\"jsonrpc\":\"2.0\",\"method\":\"sealed.finish\",\"params\":{\"m\":\"%s\"}}",
+                     m3_hex);
+            if (!send_frame(sock, sframe)) {
+                sv5_wipe(&g_sv5);
+                break;
+            }
+            hud_flow_push(1, "sealed.finish", strlen(sframe));
+            sh_ok = true;
+        } while (0);
+
+        sv5_memzero(na, sizeof(na));
+        sv5_memzero(ea, sizeof(ea));
+        sv5_memzero(psk32, sizeof(psk32));
+        sv5_memzero(&st, sizeof(st));
+        if (!sh_ok) {
+            sv5_wipe(&g_sv5);
+            g_sealed = false;
+            agent_log(LOG_LVL_ERROR, "sealed handshake failed");
+            return false;
+        }
+        g_sealed = true;
+        g_have_sess = true;
+        g_sealed_start_ms = (uint64_t)get_tick_ms();
+        agent_log(LOG_LVL_INFO, "Mutual auth complete as '%s'; sealed v5 channel active.", g_agent_id);
+        return true;
+    }
+
+    if (g_require_sealed) {
+        free(master_nonce);
+        agent_log(LOG_LVL_ERROR, "master refused sealed channel");
+        return false;
+    }
+    agent_log(LOG_LVL_INFO, "WARNING: plain v4 channel: payloads are not encrypted");
 
     /* sesskey = SHA256(psk || agent_nonce || master_nonce) */
     SHA256_CTX ctx;
@@ -2981,14 +3133,70 @@ static bool do_handshake(int sock) {
 }
 
 static void connection_loop(int sock) {
-    agent_log(LOG_LVL_INFO, CLR_GREEN "Connected to master %s:%u" CLR_RESET, g_master_host, g_master_port);
     g_have_sess = false;
+    g_sealed = false;
     if (!do_handshake(sock)) {
         agent_log(LOG_LVL_ERROR, "v4 handshake failed; dropping connection.");
+        sv5_wipe(&g_sv5);
+        g_sealed = false;
+        g_have_sess = false;
         return;
     }
+    agent_log(LOG_LVL_INFO, CLR_GREEN "Connected to master %s:%u channel=%s" CLR_RESET,
+              g_master_host, g_master_port, g_sealed ? "sealed" : "plain");
 
     while (__atomic_load_n(&g_running, __ATOMIC_RELAXED)) {
+        if (g_sealed) {
+            uint32_t net_len = 0;
+            if (!recv_all(sock, (char *)&net_len, 4)) break;
+            uint32_t n = ntohl(net_len);
+            if (n < SV5_OVERHEAD || n > MAX_FRAME_SIZE) {
+                agent_log(LOG_LVL_ERROR, "sealed record rejected; dropping connection.");
+                break;
+            }
+            uint8_t *rec = (uint8_t *)malloc(n);
+            if (!rec) {
+                agent_log(LOG_LVL_ERROR, "sealed record rejected; dropping connection.");
+                break;
+            }
+            if (!recv_all(sock, (char *)rec, n)) {
+                free(rec);
+                agent_log(LOG_LVL_ERROR, "sealed record rejected; dropping connection.");
+                break;
+            }
+            g_bytes_rx += (uint64_t)n + 4;
+            size_t pt_len = (size_t)n - SV5_OVERHEAD;
+            char *inner = (char *)malloc(pt_len + 1);
+            if (!inner) {
+                free(rec);
+                agent_log(LOG_LVL_ERROR, "sealed record rejected; dropping connection.");
+                break;
+            }
+            bool ok = (sv5_open(&g_sv5, rec, n, (uint8_t *)inner) == 0);
+            free(rec);
+            if (ok) {
+                inner[pt_len] = '\0';
+                if (pt_len == 0 || memchr(inner, '\0', pt_len) != NULL) ok = false;
+            }
+            if (!ok) {
+                free(inner);
+                agent_log(LOG_LVL_ERROR, "sealed record rejected; dropping connection.");
+                break;
+            }
+            dispatch_rpc(inner, sock);
+            free(inner);
+
+            uint64_t age_ms = (uint64_t)get_tick_ms() - g_sealed_start_ms;
+            pthread_mutex_lock(&g_send_lock);
+            uint64_t total_bytes = g_sv5.bytes_sent + g_sv5.bytes_received;
+            pthread_mutex_unlock(&g_send_lock);
+            if (age_ms >= (24ULL * 60ULL * 60ULL * 1000ULL) || total_bytes >= (1ULL << 30)) {
+                agent_log(LOG_LVL_INFO, "sealed session rotation");
+                break;
+            }
+            continue;
+        }
+
         /* Peek first 4 bytes to distinguish JSON-RPC vs Binary frame */
         uint8_t prefix[4];
         ssize_t pn = recv(sock, prefix, 4, MSG_PEEK);
@@ -3041,6 +3249,10 @@ static void connection_loop(int sock) {
             free(inner);
         }
     }
+    pthread_mutex_lock(&g_send_lock);
+    sv5_wipe(&g_sv5);
+    g_sealed = false;
+    pthread_mutex_unlock(&g_send_lock);
     g_have_sess = false;
 }
 
@@ -3103,6 +3315,11 @@ static int run_selftest(void) {
         printf("[SELFTEST] FAIL - HMAC-SHA256 vector mismatch: %s\n", hmac_hex);
         return 103;
     }
+    if (sv5_selftest() != 0) {
+        printf("[SELFTEST] sealed-v5: FAIL\n");
+        return 104;
+    }
+    printf("[SELFTEST] sealed-v5: PASS\n");
     /* Base64 round-trip */
     size_t b64_len = 0;
     char *enc = b64_encode((const unsigned char *)"Hello", 5, &b64_len);
@@ -3467,10 +3684,17 @@ int main(int argc, char *argv[]) {
             ; /* accepted for CLI parity with the Windows agent (linux is always headless) */
         else if (strcmp(argv[i], "--upgraded-from") == 0 && i + 1 < argc)
             g_upgraded_from_pid = (pid_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--require-sealed") == 0)
+            g_require_sealed = true;
         else if (strcmp(argv[i], "--selftest") == 0) {
             int r = run_selftest();
             return r;
         }
+    }
+
+    if (!g_require_sealed) {
+        const char *rs = getenv("OPENBRIDGE_REQUIRE_SEALED");
+        if (rs && strcmp(rs, "1") == 0) g_require_sealed = true;
     }
 
     if (!g_psk_token[0]) {

@@ -17,3 +17,6 @@ agents/playdate-ob/game/openbridge_DEVICE.pdx/
 agents/playdate-ob/game/Source/pdex.dll
 agents/playdate-ob/game/Source/pdex.elf
 agents/playdate-ob/game/.sentry-native/
+tests/out/
+.neon/
+.neon_artifacts/

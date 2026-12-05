@@ -14,7 +14,7 @@ if not exist "%LMINGW%" ( echo [ERROR] llvm-mingw msvcrt-i686 not found at E:\to
 :: NOTE: a -mwindows binary detaches from cmd instantly with no stdout -- this is
 :: expected. Verify via the daemon /status (or the status window), not console output.
 "%LMINGW%" -DAGENT_LEGACY_XP -O2 -s -mwindows ^
-    agent.c gui.c -o agent-legacy-x86.exe ^
+    -Ithird_party/monocypher agent.c gui.c sealed_v5.c third_party/monocypher/monocypher.c -o agent-legacy-x86.exe ^
     -lws2_32 -ladvapi32 -luser32 -lgdi32 -lpsapi -lcomctl32 -lshell32 ^
     -Wl,--major-os-version,5 -Wl,--minor-os-version,1 ^
     -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
