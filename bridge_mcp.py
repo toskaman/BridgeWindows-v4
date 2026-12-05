@@ -30,10 +30,9 @@ import sealed_v5
 
 
 def _psk_from_token(token: str) -> bytes:
-    fn = getattr(sealed_v5, 'psk_from_token', None) or getattr(sealed_v5, 'sv5_psk_from_token', None)
-    if callable(fn):
-        return fn(token)
-    return hashlib.sha256(token.encode('utf-8')).digest()
+    """v5 key from the PSK string: HKDF-SHA256(token, salt empty, "ob-v5-psk-v1"), same as every agent."""
+    return sealed_v5.psk_from_token(token)
+
 
 DEFAULT_LISTEN_HOST = "0.0.0.0"
 DEFAULT_LISTEN_PORT = 9876
