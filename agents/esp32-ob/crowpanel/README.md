@@ -42,12 +42,12 @@ Flashing replaces Elecrow's factory demo. Elecrow publishes the factory image in
 ## Run
 
 ```bash
-python agents/esp32-ob/serial_gateway.py --serial-port COM8 - 127.0.0.1:9876
+python agents/esp32-ob/serial_gateway.py --serial-port COM8 --forever - 127.0.0.1:9876
 ```
 
-Start the gateway first, then reset the board (RESET button or unplug/replug the USB cable). This
-version sends the `OB-SER-SYNC` marker once, at boot; a gateway that opens the port later never sees it
-and the link does not come up. Sending the marker before every handshake attempt is the next fix.
+The firmware sends the `OB-SER-SYNC` marker before every handshake attempt (about every 12 s while no
+master answers), so the gateway can be started before or after the board. `--forever` makes the gateway wait for the
+next marker after a link drop instead of exiting.
 
 ## Methods
 

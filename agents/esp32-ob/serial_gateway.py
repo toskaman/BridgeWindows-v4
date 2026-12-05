@@ -26,10 +26,15 @@ def open_serial(port, baud=115200, timeout=30):
             self._s = inner
 
         def recv(self, n):
-            chunk = self._s.read(n if n > 0 else 1)
-            if chunk:
-                return bytes(chunk)
-            raise TimeoutError("serial read timeout")
+            # Like socket.recv: return as soon as some bytes are there. pyserial's read(n) waits for all n
+            # bytes (or the timeout), which held every short frame back by up to 30 s on a real port.
+            chunk = self._s.read(1)
+            if not chunk:
+                raise TimeoutError("serial read timeout")
+            waiting = getattr(self._s, "in_waiting", 0) or 0
+            if waiting and n > 1:
+                chunk += self._s.read(min(n - 1, waiting))
+            return bytes(chunk)
 
         def sendall(self, data):
             self._s.write(bytes(data))
@@ -37,7 +42,16 @@ def open_serial(port, baud=115200, timeout=30):
         def close(self):
             self._s.close()
 
-    return Port(serial.serial_for_url(port, baudrate=baud, timeout=timeout))
+    inner = serial.serial_for_url(port, baudrate=baud, timeout=timeout, do_not_open=True)
+    # ESP32 boards wire DTR/RTS to the EN and IO0 (boot) lines. pyserial asserts both on open by default,
+    # which can hold the board in reset; release them before opening so the board keeps running.
+    try:
+        inner.dtr = False
+        inner.rts = False
+    except (AttributeError, ValueError):
+        pass
+    inner.open()
+    return Port(inner)
 
 MARKER = b"OB-SER-SYNC"  # line end consumed through \n (firmware prints \r\n)
 CHUNK = 4096
@@ -103,17 +117,53 @@ def _pump(src, dst, stats, direction, stop, log):
         stop.set()
 
 
+def _wait_for_marker(ser, stats, log):
+    """Read serial until the sync marker line; return the bytes after it. Nothing before the marker is kept."""
+    buf = b""
+    while True:
+        try:
+            data = ser.recv(CHUNK)
+        except TimeoutError:
+            continue  # serial idle poll: keep waiting for the board
+        if not data:
+            raise ConnectionError("serial closed before the sync marker")
+        buf += data
+        i = buf.find(MARKER)
+        if i < 0:
+            keep = buf[-(len(MARKER) - 1):]
+            stats.dropped += len(buf) - len(keep)
+            buf = keep
+            continue
+        eol = buf.find(b"\n", i)
+        if eol < 0:
+            stats.dropped += i
+            buf = buf[i:]
+            continue
+        log("pre-marker bytes: %r" % (buf[:i])[-300:])
+        stats.dropped += eol + 1
+        stats.synced = True
+        stats.t_sync = time.time()
+        log("SYNC after %d dropped bytes" % stats.dropped)
+        return buf[eol + 1:]
+
+
 def run(serial_addr, bridge_addr, log=print, ready=None, serial_port=None):
-    """Connect both sides and pipe until either drops. Returns PipeStats.
+    """Wait for the board's sync marker, then connect to the bridge and pipe until either side drops.
+    Returns PipeStats. The bridge connection is opened only after the marker, so a master's handshake
+    timeout never runs while the board is still booting or between its handshake attempts.
     serial_port: local port/URL via pyserial instead of the serial_addr TCP."""
     stats, stop = PipeStats(), threading.Event()
     ser = open_serial(serial_port) if serial_port else socket.create_connection(serial_addr, timeout=30)
     try:
+        rest = _wait_for_marker(ser, stats, log)
         br = socket.create_connection(bridge_addr, timeout=30)
-    except OSError:
+    except (OSError, ConnectionError):
         ser.close()
         raise
     log("serial %s <-> bridge %s" % (serial_addr, bridge_addr))
+    if rest:
+        br.sendall(rest)
+        stats.ser_to_bridge += len(rest)
     if ready is not None:
         ready()
     t1 = threading.Thread(target=_pump, args=(ser, br, stats, "S2B", stop, log), daemon=True)
@@ -130,25 +180,38 @@ def run(serial_addr, bridge_addr, log=print, ready=None, serial_port=None):
 def main(argv):
     serial_port = None
     args = list(argv[1:])
+    forever = "--forever" in args
+    if forever:
+        args.remove("--forever")
     if "--serial-port" in args:
         i = args.index("--serial-port")
         try:
             serial_port = args[i + 1]
         except IndexError:
-            print("usage: serial_gateway.py [--serial-port PORT] <serial-host:port|-> <bridge-host:port>")
+            print("usage: serial_gateway.py [--serial-port PORT] [--forever] <serial-host:port|-> <bridge-host:port>")
             return 2
         del args[i:i + 2]
     if len(args) != 2:
-        print("usage: serial_gateway.py [--serial-port PORT] <serial-host:port|-> <bridge-host:port>")
+        print("usage: serial_gateway.py [--serial-port PORT] [--forever] <serial-host:port|-> <bridge-host:port>")
         return 2
     def addr(s):
         h, p = s.rsplit(":", 1)
         return h, int(p)
-    stats = run(addr(args[0]) if args[0] != "-" else (None, None), addr(args[1]),
-                serial_port=serial_port)
-    print("done synced=%s dropped=%d s2b=%d b2s=%d" % (
-        stats.synced, stats.dropped, stats.ser_to_bridge, stats.bridge_to_ser))
-    return 0 if stats.synced else 1
+    while True:
+        try:
+            stats = run(addr(args[0]) if args[0] != "-" else (None, None), addr(args[1]),
+                        serial_port=serial_port)
+        except (OSError, ConnectionError) as e:
+            if not forever:
+                raise
+            print("link error: %s; retrying in 2 s" % e)
+            time.sleep(2)
+            continue
+        print("done synced=%s dropped=%d s2b=%d b2s=%d" % (
+            stats.synced, stats.dropped, stats.ser_to_bridge, stats.bridge_to_ser))
+        if not forever:
+            return 0 if stats.synced else 1
+        time.sleep(2)  # --forever: wait for the board's next sync marker
 
 
 if __name__ == "__main__":

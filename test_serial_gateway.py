@@ -123,6 +123,10 @@ class GatewayTests(unittest.TestCase):
             def __init__(self):
                 self.to_read = b"OB-SER-SYNC\r\nHI"
 
+            @property
+            def in_waiting(self):
+                return len(self.to_read)
+
             def read(self, n):
                 out, self.to_read = self.to_read[:n], self.to_read[n:]
                 return out
@@ -135,8 +139,12 @@ class GatewayTests(unittest.TestCase):
             def close(self):
                 opened["closed"] = True
 
-        def serial_for_url(port, baudrate=115200, timeout=30):
-            opened["port"], opened["baud"] = port, baudrate
+            def open(self):
+                # DTR/RTS must already be released when the port opens (else the ESP32 can sit in reset)
+                opened["lines_at_open"] = (getattr(self, "dtr", None), getattr(self, "rts", None))
+
+        def serial_for_url(port, baudrate=115200, timeout=30, do_not_open=False):
+            opened["port"], opened["baud"], opened["deferred"] = port, baudrate, do_not_open
             return FakeInner()
 
         fake.serial_for_url = serial_for_url
@@ -144,6 +152,8 @@ class GatewayTests(unittest.TestCase):
         try:
             p = serial_gateway.open_serial("COM9")
             self.assertEqual(p.recv(64), b"OB-SER-SYNC\r\nHI")
+            self.assertTrue(opened["deferred"])
+            self.assertEqual(opened["lines_at_open"], (False, False))
             p.sendall(b"YO")
             with self.assertRaises(TimeoutError):
                 p.recv(64)

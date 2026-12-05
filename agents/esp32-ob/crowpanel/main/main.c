@@ -315,8 +315,9 @@ static void proto_task(void *arg) {
         }
     }
 
+    /* Sent before every handshake attempt (not only at boot): a serial gateway that opens the port after the
+     * board has booted drops everything before this marker, so a one-time marker would never be seen. */
     static const char sync_mark[] = "OB-SER-SYNC\r\n";
-    uart_write_bytes(V4_UART, sync_mark, sizeof(sync_mark) - 1);
 
     memset(&g_agent, 0, sizeof(g_agent));
     g_agent.read = idf_read;
@@ -334,6 +335,8 @@ static void proto_task(void *arg) {
             first_attempt = false;
         }
 
+        uart_flush_input(V4_UART);
+        uart_write_bytes(V4_UART, sync_mark, sizeof(sync_mark) - 1);
         if (ob_handshake(&g_agent, OB_AGENT_ID, k_ob_psk) != 0) {
             panel_ui_set_link_state(PANEL_LINK_LOST);
             vTaskDelay(pdMS_TO_TICKS(2000));
