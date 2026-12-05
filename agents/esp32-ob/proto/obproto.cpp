@@ -335,7 +335,7 @@ int ob_serve(ob_agent_t *a, int max_requests) {
     (void)g_uptime_base;
     while (served < max_requests) {
         unsigned long up;
-        if (recv_wrapped(a, inner, sizeof(inner), 15000) < 0)
+        if (recv_wrapped(a, inner, sizeof(inner), a->recv_timeout_ms > 0 ? a->recv_timeout_ms : 15000) < 0)
             return served > 0 ? served : -1;
         if (json_get_str(inner, "method", method, sizeof(method)) < 0)
             return served > 0 ? served : -2;
@@ -399,10 +399,26 @@ int ob_serve(ob_agent_t *a, int max_requests) {
                      id_was_str ? "\"" : "", idraw, id_was_str ? "\"" : "",
                      code, code == 0 ? s64 : "", code == 0 ? "" : s64);
         } else {
-            snprintf(reply, sizeof(reply),
-                     "{\"jsonrpc\":\"2.0\",\"id\":%s%s%s,"
-                     "\"error\":{\"code\":-32601,\"message\":\"unsupported on ESP32\"}}",
-                     id_was_str ? "\"" : "", idraw, id_was_str ? "\"" : "");
+            int er = 0;
+            char extres[3072];
+            extres[0] = 0;
+            if (a->ext)
+                er = a->ext(a->ctx, method, inner, extres, sizeof(extres));
+            if (er == 1) {
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%s%s%s,\"result\":%s}",
+                         id_was_str ? "\"" : "", idraw, id_was_str ? "\"" : "", extres);
+            } else if (er == -1) {
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%s%s%s,"
+                         "\"error\":{\"code\":-32602,\"message\":\"invalid params\"}}",
+                         id_was_str ? "\"" : "", idraw, id_was_str ? "\"" : "");
+            } else {
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%s%s%s,"
+                         "\"error\":{\"code\":-32601,\"message\":\"unsupported on ESP32\"}}",
+                         id_was_str ? "\"" : "", idraw, id_was_str ? "\"" : "");
+            }
         }
         if (getenv("OB_DEBUG")) {
             char sk[65];
