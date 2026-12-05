@@ -70,7 +70,8 @@ class GatewayTests(unittest.TestCase):
         s = gw_stats["s"]
         self.assertTrue(s.synced)
         self.assertEqual(b"".join(got_bridge), b"FRAME-HELLO")  # chatter dropped
-        self.assertEqual(b"".join(got_serial), b"FRAME-REPLY")  # bridge bytes pass
+        # The gateway first asks the board to resync, then bridge bytes pass untouched.
+        self.assertEqual(b"".join(got_serial), serial_gateway.RESYNC + b"FRAME-REPLY")
         self.assertGreater(s.dropped, 0)
 
     def test_split_marker_across_chunks(self):

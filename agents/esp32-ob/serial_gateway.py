@@ -16,9 +16,11 @@ import threading
 import time
 
 
-def open_serial(port, baud=115200, timeout=30):
+def open_serial(port, baud=115200, timeout=0.5):
     """Open a local serial port (COMx, /dev/ttyUSB0) or pyserial URL
-    (socket://...). Returns a socket-like object (recv/sendall/close)."""
+    (socket://...). Returns a socket-like object (recv/sendall/close). The short read timeout only paces
+    the idle poll: the pumps check their stop flag between reads, so a dropped bridge ends the serial side
+    within half a second instead of after a 30 s read."""
     import serial
 
     class Port:
@@ -54,6 +56,10 @@ def open_serial(port, baud=115200, timeout=30):
     return Port(inner)
 
 MARKER = b"OB-SER-SYNC"  # line end consumed through \n (firmware prints \r\n)
+# Sent to the board each time the gateway (re)opens the serial side. A board still serving an old session
+# reads it as an oversized frame, drops that session and starts a fresh handshake (marker within ~2 s),
+# instead of waiting for its 60 s receive timeout. A board that is booting or handshaking ignores it.
+RESYNC = b"OB-SER-RESYNC\r\n"
 CHUNK = 4096
 
 
@@ -155,6 +161,7 @@ def run(serial_addr, bridge_addr, log=print, ready=None, serial_port=None):
     stats, stop = PipeStats(), threading.Event()
     ser = open_serial(serial_port) if serial_port else socket.create_connection(serial_addr, timeout=30)
     try:
+        ser.sendall(RESYNC)
         rest = _wait_for_marker(ser, stats, log)
         br = socket.create_connection(bridge_addr, timeout=30)
     except (OSError, ConnectionError):

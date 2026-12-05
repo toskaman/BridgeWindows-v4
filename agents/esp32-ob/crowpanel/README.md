@@ -58,8 +58,18 @@ next marker after a link drop instead of exiting.
 | `panel.set_state` | `id`, `state` | `{"ok":true}`; unknown id gives an "invalid params" error |
 | `panel.poll` | none | `{"events":[{id,seq,ms}]}` (taps since the last poll; 32 kept, `"dropped":true` if more) |
 | `panel.status` | `text` (64 characters max) | `{"ok":true}` |
+| `panel.confirm` | `id`, `title` (40), `text` (160), `timeout_s` (5 to 300, default 60) | Shows an Approve / Reject dialog with a countdown; `{"ok":true,...}`, or `{"ok":false,"busy":true,"pending":id}` if one is already shown. The answer arrives in `panel.poll` as `{"id":..,"decision":"approve"/"reject"/"timeout"/"cancelled"}`. Only a tap on Approve gives `approve`; a lost link closes the dialog with no decision. |
+| `panel.confirm_cancel` | `id` | `{"ok":true,"cancelled":bool}` |
+| `panel.set_devices` | `devices`: 0 to 12 of `{id, name, kind, state, detail}` (`state`: online, offline, busy, error, unknown), optional `title` | `{"ok":true,"devices":n}`; a tap on a row appears in `panel.poll` with `"device":true` |
+| `panel.set_view` | `view`: `tiles` or `devices` (the top-bar button switches too) | `{"ok":true,"view":...}` |
+| `audio.tone` | `freq` (100 to 8000), `ms` (20 to 3000), `volume` (1 to 100) | Plays a sine on the speaker connector (NS4168, speaker power through the STC8). Function switch `00`. |
+| `audio.level` | `ms` (100 to 3000), `slot` (0 default, 1) | Microphone level: `rms`, `peak`, `dbfs` (DC removed). |
+| `audio.record` / `audio.read` | `ms` (100 to 5000) / `offset`, `len` (up to 2048) | Records 16 kHz mono s16le, then reads it back in base64 chunks. |
 | `wm.probe` | none | Diagnostic for the wireless-module header (ESP32-H2 / C6): listens and sends an OpenThread CLI line and a Spinel request on GPIO19/20 at 115200 and 460800 baud, returns byte counts, the first bytes and a verdict (`spinel`, `cli`, `bytes`, `silent`). Takes about 6 s; the panel does not answer other calls meanwhile. |
 | `wm.passthrough` | `baud` (9600 to 921600, default 115200), `swap` (bool, default false) | `{"ok":true,"baud":n,"tx":20,"rx":19,...}`. After the reply the panel stops serving OpenBridge and relays UART0 (the USB serial port) to UART1 on GPIO19/20 (`swap` puts TX on 19 and RX on 20), so a PC tool can talk to the wireless module directly. Reset the panel to leave. |
+
+Buttons change colour when pressed and never move or grow (no theme grow, no transitions): geometry
+animations force partial redraws over several frames, which looked like shaking on this panel.
 
 Tile ids are 1 to 24 characters from `a-z 0-9 _ -`, labels 24 characters, states 16. A tile whose state
 is `on` is drawn in the accent colour. `sys.ping`, `sys.diag` and the restricted `exec.run` allowlist of

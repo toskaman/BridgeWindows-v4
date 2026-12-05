@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "lvgl.h"
 
 #define PANEL_WIDTH      800
@@ -21,6 +22,18 @@
 #define PANEL_STATUS_MAX 64
 #define PANEL_EVT_CAP    32
 #define JSON_MAX_DEPTH   16
+#define PANEL_MAX_DEVICES 12
+#define PANEL_DEV_NAME_MAX 24
+#define PANEL_DEV_KIND_MAX 12
+#define PANEL_DEV_DETAIL_MAX 40
+#define PANEL_CF_TITLE_MAX 40
+#define PANEL_CF_TEXT_MAX 160
+#define PANEL_DECISION_MAX 11
+#define DEV_ROW_H        56
+
+#define EVT_KIND_TILE    0
+#define EVT_KIND_DEVICE  1
+#define EVT_KIND_CONFIRM 2
 
 #define BAR_HEIGHT       56
 #define GRID_TOP         BAR_HEIGHT
@@ -61,7 +74,17 @@ typedef struct {
     char id[PANEL_ID_MAX + 1];
     uint32_t seq;
     uint32_t ms;
+    uint8_t kind;
+    char decision[PANEL_DECISION_MAX + 1];
 } panel_evt_t;
+
+typedef struct {
+    char id[PANEL_ID_MAX + 1];
+    char name[PANEL_DEV_NAME_MAX + 1];
+    char kind[PANEL_DEV_KIND_MAX + 1];
+    char state[12];
+    char detail[PANEL_DEV_DETAIL_MAX + 1];
+} device_model_t;
 
 static SemaphoreHandle_t s_lvgl_mux = NULL;
 static SemaphoreHandle_t s_evt_mux = NULL;
@@ -82,6 +105,42 @@ static uint8_t s_evt_head = 0;
 static uint8_t s_evt_count = 0;
 static uint32_t s_evt_seq = 0;
 static bool s_evt_dropped = false;
+
+/* Views: 0 = tiles grid, 1 = devices list. */
+static int s_view = 0;
+static lv_obj_t *s_view_btn_lbl = NULL;
+static lv_obj_t *s_dev_list = NULL;
+static lv_obj_t *s_dev_empty = NULL;
+static lv_obj_t *s_dev_rows[PANEL_MAX_DEVICES];
+static lv_obj_t *s_dev_dots[PANEL_MAX_DEVICES];
+static lv_obj_t *s_dev_names[PANEL_MAX_DEVICES];
+static lv_obj_t *s_dev_kinds[PANEL_MAX_DEVICES];
+static lv_obj_t *s_dev_details[PANEL_MAX_DEVICES];
+static device_model_t s_devices[PANEL_MAX_DEVICES];
+static int s_dev_count = 0;
+static char s_tiles_title[PANEL_TITLE_MAX + 1] = "OpenBridge";
+static char s_dev_title[PANEL_CF_TITLE_MAX + 1] = "Devices";
+
+/* Physical approval dialog. Only a tap on Approve can produce "approve". */
+static lv_obj_t *s_cf_overlay = NULL;
+static lv_obj_t *s_cf_title = NULL;
+static lv_obj_t *s_cf_text = NULL;
+static lv_obj_t *s_cf_count = NULL;
+static lv_timer_t *s_cf_timer = NULL;
+static bool s_cf_active = false;
+static int s_cf_remaining = 0;
+static char s_cf_id[PANEL_ID_MAX + 1];
+
+/* Buttons change colour when pressed and nothing else: no theme grow (Kconfig), no slide, and theme
+ * transitions last 0 ms (Kconfig). Geometry changes on press force partial redraws over several frames and
+ * look like the widget shakes. Do not set a NULL transition here: LVGL 9.1 dereferences it on every press. */
+static void flat_button(lv_obj_t *b) {
+    lv_obj_set_style_transform_width(b, 0, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_transform_height(b, 0, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_translate_y(b, 0, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_width(b, 0, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_outline_width(b, 0, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
+}
 
 /* ---------- Minimal strict JSON parser helpers ---------- */
 
@@ -336,7 +395,7 @@ static bool is_valid_tile_id(const char *id, size_t len) {
 
 /* ---------- Tap event ring buffer ---------- */
 
-static void evt_push(const char *id) {
+static void evt_push_ex(const char *id, uint8_t kind, const char *decision) {
     if (!s_evt_mux || !id || id[0] == '\0') {
         return;
     }
@@ -357,7 +416,18 @@ static void evt_push(const char *id) {
     s_evt_buf[idx].id[PANEL_ID_MAX] = '\0';
     s_evt_buf[idx].seq = s_evt_seq;
     s_evt_buf[idx].ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    s_evt_buf[idx].kind = kind;
+    if (decision) {
+        strncpy(s_evt_buf[idx].decision, decision, PANEL_DECISION_MAX);
+        s_evt_buf[idx].decision[PANEL_DECISION_MAX] = '\0';
+    } else {
+        s_evt_buf[idx].decision[0] = '\0';
+    }
     xSemaphoreGive(s_evt_mux);
+}
+
+static void evt_push(const char *id) {
+    evt_push_ex(id, EVT_KIND_TILE, NULL);
 }
 
 /* ---------- LVGL helpers (caller must hold s_lvgl_mux) ---------- */
@@ -384,6 +454,241 @@ static void tile_click_cb(lv_event_t *e) {
         return;
     }
     evt_push(s_tiles[idx].id);
+}
+
+/* ---------- Views (caller must hold s_lvgl_mux) ---------- */
+
+static void apply_view_locked(void) {
+    bool dev = (s_view == 1);
+    for (int i = 0; i < PANEL_MAX_TILES; i++) {
+        if (!dev && i < s_tile_count) {
+            lv_obj_remove_flag(s_tile_btns[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_tile_btns[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (dev || s_tile_count > 0) {
+        lv_obj_add_flag(s_notice_lbl, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(s_notice_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (dev) {
+        lv_obj_remove_flag(s_dev_list, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_dev_list, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_label_set_text(s_title_lbl, dev ? s_dev_title : s_tiles_title);
+    lv_label_set_text(s_view_btn_lbl, dev ? "Tiles" : "Devices");
+}
+
+static void view_btn_cb(lv_event_t *e) {
+    (void)e;
+    s_view = (s_view == 1) ? 0 : 1;
+    apply_view_locked();
+}
+
+static uint32_t device_state_color(const char *state) {
+    if (strcmp(state, "online") == 0) return 0x22C55E;
+    if (strcmp(state, "busy") == 0) return 0xF59E0B;
+    if (strcmp(state, "error") == 0) return 0xEF4444;
+    if (strcmp(state, "offline") == 0) return 0x6B7280;
+    return 0x9CA3AF;
+}
+
+static void device_row_cb(lv_event_t *e) {
+    int idx = (int)(uintptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx >= s_dev_count) {
+        return;
+    }
+    evt_push_ex(s_devices[idx].id, EVT_KIND_DEVICE, NULL);
+}
+
+/* ---------- Confirmation dialog (caller must hold s_lvgl_mux) ---------- */
+
+static void confirm_update_count_locked(void) {
+    char buf[40];
+    snprintf(buf, sizeof(buf), "Auto-reject in %d s", s_cf_remaining);
+    lv_label_set_text(s_cf_count, buf);
+}
+
+static void confirm_close_locked(const char *decision) {
+    if (!s_cf_active) {
+        return;
+    }
+    s_cf_active = false;
+    lv_timer_pause(s_cf_timer);
+    lv_obj_add_flag(s_cf_overlay, LV_OBJ_FLAG_HIDDEN);
+    if (decision) {
+        evt_push_ex(s_cf_id, EVT_KIND_CONFIRM, decision);
+    }
+}
+
+static void confirm_timer_cb(lv_timer_t *t) {
+    (void)t;
+    if (!s_cf_active) {
+        return;
+    }
+    s_cf_remaining--;
+    if (s_cf_remaining <= 0) {
+        confirm_close_locked("timeout");
+        return;
+    }
+    confirm_update_count_locked();
+}
+
+static void confirm_approve_cb(lv_event_t *e) {
+    (void)e;
+    confirm_close_locked("approve");
+}
+
+static void confirm_reject_cb(lv_event_t *e) {
+    (void)e;
+    confirm_close_locked("reject");
+}
+
+static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color) {
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, "");
+    lv_obj_set_style_text_font(l, font, LV_PART_MAIN);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), LV_PART_MAIN);
+    return l;
+}
+
+static lv_obj_t *make_dialog_button(lv_obj_t *parent, const char *text, uint32_t color, lv_event_cb_t cb) {
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_size(b, 220, 70);
+    lv_obj_set_style_radius(b, 12, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(b, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(b, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(b, LV_OPA_70, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_t *l = make_label(b, &lv_font_montserrat_28, 0xFFFFFF);
+    lv_label_set_text(l, text);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    flat_button(b);
+    return b;
+}
+
+static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
+    /* Top-bar view toggle */
+    lv_obj_t *vb = lv_button_create(top_bar);
+    lv_obj_set_size(vb, 120, 40);
+    lv_obj_align(vb, LV_ALIGN_LEFT_MID, 360, 0);
+    lv_obj_set_style_radius(vb, 10, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(vb, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(vb, lv_color_hex(COL_BORDER_BAR), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(vb, LV_OPA_COVER, LV_PART_MAIN);
+    s_view_btn_lbl = make_label(vb, &lv_font_montserrat_20, COL_TEXT_PRIMARY);
+    lv_label_set_text(s_view_btn_lbl, "Devices");
+    lv_obj_center(s_view_btn_lbl);
+    lv_obj_add_event_cb(vb, view_btn_cb, LV_EVENT_CLICKED, NULL);
+    flat_button(vb);
+
+    /* Devices list (hidden until the devices view is selected) */
+    s_dev_list = lv_obj_create(scr);
+    lv_obj_set_size(s_dev_list, PANEL_WIDTH, PANEL_HEIGHT - 2 * BAR_HEIGHT);
+    lv_obj_set_pos(s_dev_list, 0, BAR_HEIGHT);
+    lv_obj_set_style_radius(s_dev_list, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_dev_list, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_dev_list, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_dev_list, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(s_dev_list, 6, LV_PART_MAIN);
+    lv_obj_set_flex_flow(s_dev_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_dev_list, LV_DIR_VER);
+
+    s_dev_empty = make_label(s_dev_list, &lv_font_montserrat_28, COL_TEXT_MUTED);
+    lv_label_set_text(s_dev_empty, "No devices");
+
+    for (int i = 0; i < PANEL_MAX_DEVICES; i++) {
+        lv_obj_t *row = lv_button_create(s_dev_list);
+        lv_obj_set_size(row, PANEL_WIDTH - 16, DEV_ROW_H);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_radius(row, 10, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(row, 0, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(row, lv_color_hex(COL_TILE_NEUTRAL_BG), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(row, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(row, lv_color_hex(COL_TILE_NEUTRAL_BORDER), LV_PART_MAIN);
+        lv_obj_set_style_border_color(row, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_PRESSED);
+
+        lv_obj_t *dot = lv_obj_create(row);
+        lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(dot, 16, 16);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_border_width(dot, 0, LV_PART_MAIN);
+        lv_obj_align(dot, LV_ALIGN_LEFT_MID, 4, 0);
+
+        lv_obj_t *name = make_label(row, &lv_font_montserrat_20, COL_TEXT_PRIMARY);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(name, 300);
+        lv_obj_align(name, LV_ALIGN_LEFT_MID, 32, 0);
+
+        lv_obj_t *kind = make_label(row, &lv_font_montserrat_20, COL_TEXT_MUTED);
+        lv_label_set_long_mode(kind, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(kind, 140);
+        lv_obj_align(kind, LV_ALIGN_LEFT_MID, 340, 0);
+
+        lv_obj_t *detail = make_label(row, &lv_font_montserrat_20, COL_TEXT_STATUS);
+        lv_label_set_long_mode(detail, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(detail, 270);
+        lv_obj_set_style_text_align(detail, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
+        lv_obj_align(detail, LV_ALIGN_RIGHT_MID, -4, 0);
+
+        lv_obj_add_event_cb(row, device_row_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        flat_button(row);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        s_dev_rows[i] = row;
+        s_dev_dots[i] = dot;
+        s_dev_names[i] = name;
+        s_dev_kinds[i] = kind;
+        s_dev_details[i] = detail;
+    }
+    lv_obj_add_flag(s_dev_list, LV_OBJ_FLAG_HIDDEN);
+
+    /* Confirmation dialog on the top layer, above every view */
+    s_cf_overlay = lv_obj_create(lv_layer_top());
+    lv_obj_remove_flag(s_cf_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_cf_overlay, LV_OBJ_FLAG_CLICKABLE);   /* swallow taps outside the card */
+    lv_obj_set_size(s_cf_overlay, PANEL_WIDTH, PANEL_HEIGHT);
+    lv_obj_set_pos(s_cf_overlay, 0, 0);
+    lv_obj_set_style_radius(s_cf_overlay, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_cf_overlay, 0, LV_PART_MAIN);
+    /* Opaque dark backdrop: a translucent one would blend all 800x480 pixels in PSRAM on every redraw. */
+    lv_obj_set_style_bg_color(s_cf_overlay, lv_color_hex(0x070B14), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_cf_overlay, LV_OPA_COVER, LV_PART_MAIN);
+
+    lv_obj_t *card = lv_obj_create(s_cf_overlay);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(card, 600, 320);
+    lv_obj_center(card);
+    lv_obj_set_style_radius(card, 16, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(card, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(card, 20, LV_PART_MAIN);
+
+    s_cf_title = make_label(card, &lv_font_montserrat_28, COL_BG_SCREEN);
+    lv_label_set_long_mode(s_cf_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_cf_title, 560);
+    lv_obj_align(s_cf_title, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    s_cf_text = make_label(card, &lv_font_montserrat_20, 0x334155);
+    lv_label_set_long_mode(s_cf_text, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_cf_text, 560);
+    lv_obj_align(s_cf_text, LV_ALIGN_TOP_LEFT, 0, 44);
+
+    s_cf_count = make_label(card, &lv_font_montserrat_20, 0x64748B);
+    lv_obj_align(s_cf_count, LV_ALIGN_BOTTOM_LEFT, 0, -86);
+
+    lv_obj_t *ok = make_dialog_button(card, "Approve", 0x16A34A, confirm_approve_cb);
+    lv_obj_align(ok, LV_ALIGN_BOTTOM_LEFT, 20, 0);
+    lv_obj_t *no = make_dialog_button(card, "Reject", 0xDC2626, confirm_reject_cb);
+    lv_obj_align(no, LV_ALIGN_BOTTOM_RIGHT, -20, 0);
+
+    lv_obj_add_flag(s_cf_overlay, LV_OBJ_FLAG_HIDDEN);
+    s_cf_timer = lv_timer_create(confirm_timer_cb, 1000, NULL);
+    lv_timer_pause(s_cf_timer);
 }
 
 /* ---------- Public API ---------- */
@@ -431,7 +736,7 @@ bool panel_ui_init(void) {
     s_title_lbl = lv_label_create(top_bar);
     lv_label_set_text(s_title_lbl, "OpenBridge");
     lv_label_set_long_mode(s_title_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_title_lbl, 460);
+    lv_obj_set_width(s_title_lbl, 330);
     lv_obj_set_style_text_font(s_title_lbl, &lv_font_montserrat_28, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_title_lbl, lv_color_hex(COL_TEXT_PRIMARY), LV_PART_MAIN);
     lv_obj_align(s_title_lbl, LV_ALIGN_LEFT_MID, 20, 0);
@@ -472,7 +777,7 @@ bool panel_ui_init(void) {
         lv_obj_set_style_bg_opa(btn, LV_OPA_80, LV_PART_MAIN | LV_STATE_PRESSED);
         lv_obj_set_style_border_width(btn, 3, LV_PART_MAIN | LV_STATE_PRESSED);
         lv_obj_set_style_border_color(btn, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_PRESSED);
-        lv_obj_set_style_translate_y(btn, 3, LV_PART_MAIN | LV_STATE_PRESSED);
+        flat_button(btn);
 
         lv_obj_t *lbl_top = lv_label_create(btn);
         lv_label_set_text(lbl_top, "");
@@ -521,6 +826,7 @@ bool panel_ui_init(void) {
     lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(COL_TEXT_STATUS), LV_PART_MAIN);
     lv_obj_align(s_status_lbl, LV_ALIGN_LEFT_MID, 20, 0);
 
+    build_extra_ui(scr, top_bar);
     return true;
 }
 
@@ -550,6 +856,9 @@ void panel_ui_set_link_state(panel_link_state_t state) {
     }
     lv_label_set_text(s_link_lbl, text);
     lv_obj_set_style_text_color(s_link_lbl, lv_color_hex(col), LV_PART_MAIN);
+    if (state != PANEL_LINK_CONNECTED) {
+        confirm_close_locked(NULL);   /* the master that asked is gone: no decision is reported */
+    }
 
     if (s_tile_count == 0 && s_notice_lbl) {
         if (state == PANEL_LINK_CONNECTED) {
@@ -582,6 +891,9 @@ void panel_ui_show_notice(const char *title_state, const char *center_msg, const
         lv_obj_add_flag(s_tile_btns[i], LV_OBJ_FLAG_HIDDEN);
     }
     s_tile_count = 0;
+    s_view = 0;
+    lv_obj_add_flag(s_dev_list, LV_OBJ_FLAG_HIDDEN);
+    confirm_close_locked(NULL);
 
     if (title_state) {
         lv_label_set_text(s_link_lbl, title_state);
@@ -600,11 +912,28 @@ void panel_ui_show_notice(const char *title_state, const char *center_msg, const
 
 /* ---------- RPC method handlers ---------- */
 
+static const char *reset_reason_name(void) {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:  return "poweron";
+        case ESP_RST_EXT:      return "external";
+        case ESP_RST_SW:       return "software";
+        case ESP_RST_PANIC:    return "panic";
+        case ESP_RST_INT_WDT:  return "int_wdt";
+        case ESP_RST_TASK_WDT: return "task_wdt";
+        case ESP_RST_WDT:      return "wdt";
+        case ESP_RST_BROWNOUT: return "brownout";
+        default:               return "other";
+    }
+}
+
 static int handle_panel_info(char *result_json, size_t cap) {
     int n = snprintf(result_json, cap,
                      "{\"model\":\"CrowPanel Advance 4.3\",\"width\":%d,\"height\":%d,"
-                     "\"touch\":true,\"max_tiles\":%d,\"fw\":\"ob-crowpanel-0.1\"}",
-                     PANEL_WIDTH, PANEL_HEIGHT, PANEL_MAX_TILES);
+                     "\"touch\":true,\"max_tiles\":%d,\"max_devices\":%d,\"fw\":\"ob-crowpanel-0.2\","
+                     "\"features\":[\"tiles\",\"status\",\"confirm\",\"devices\",\"audio\"],"
+                     "\"reset\":\"%s\",\"uptime_ms\":%lu}",
+                     PANEL_WIDTH, PANEL_HEIGHT, PANEL_MAX_TILES, PANEL_MAX_DEVICES, reset_reason_name(),
+                     (unsigned long)(esp_timer_get_time() / 1000ULL));
     return (n > 0 && (size_t)n < cap) ? 1 : -1;
 }
 
@@ -689,21 +1018,16 @@ static int handle_panel_set_tiles(const char *req_json, char *result_json, size_
         return -1;
     }
     if (has_title) {
-        lv_label_set_text(s_title_lbl, new_title[0] ? new_title : "OpenBridge");
+        snprintf(s_tiles_title, sizeof(s_tiles_title), "%s", new_title[0] ? new_title : "OpenBridge");
     }
-    lv_obj_add_flag(s_notice_lbl, LV_OBJ_FLAG_HIDDEN);
     s_tile_count = count;
-    for (int i = 0; i < PANEL_MAX_TILES; i++) {
-        if (i < count) {
-            s_tiles[i] = parsed[i];
-            lv_label_set_text(s_tile_lbls[i], s_tiles[i].label);
-            lv_label_set_text(s_tile_states[i], s_tiles[i].state);
-            apply_tile_style_locked(i);
-            lv_obj_remove_flag(s_tile_btns[i], LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_tile_btns[i], LV_OBJ_FLAG_HIDDEN);
-        }
+    for (int i = 0; i < count; i++) {
+        s_tiles[i] = parsed[i];
+        lv_label_set_text(s_tile_lbls[i], s_tiles[i].label);
+        lv_label_set_text(s_tile_states[i], s_tiles[i].state);
+        apply_tile_style_locked(i);
     }
+    apply_view_locked();
     panel_ui_unlock();
 
     int n = snprintf(result_json, cap, "{\"ok\":true,\"tiles\":%d}", count);
@@ -781,12 +1105,23 @@ static int handle_panel_poll(char *result_json, size_t cap) {
     pos += (size_t)n;
 
     for (uint8_t i = 0; i < count; i++) {
+        const char *extra_k = "";
+        const char *extra_v = "";
+        const char *extra_e = "";
+        if (snap[i].kind == EVT_KIND_CONFIRM) {
+            extra_k = ",\"decision\":\"";
+            extra_v = snap[i].decision;
+            extra_e = "\"";
+        } else if (snap[i].kind == EVT_KIND_DEVICE) {
+            extra_k = ",\"device\":true";
+        }
         n = snprintf(result_json + pos, cap - pos,
-                     "%s{\"id\":\"%s\",\"seq\":%lu,\"ms\":%lu}",
+                     "%s{\"id\":\"%s\",\"seq\":%lu,\"ms\":%lu%s%s%s}",
                      (i > 0) ? "," : "",
                      snap[i].id,
                      (unsigned long)snap[i].seq,
-                     (unsigned long)snap[i].ms);
+                     (unsigned long)snap[i].ms,
+                     extra_k, extra_v, extra_e);
         if (n < 0 || (size_t)n >= cap - pos) {
             return -1;
         }
@@ -823,6 +1158,243 @@ static int handle_panel_status(const char *req_json, char *result_json, size_t c
     return (n > 0 && (size_t)n < cap) ? 1 : -1;
 }
 
+static int parse_int_param(const char *params, const char *key, int lo, int hi, int def, int *out) {
+    const char *v = j_obj_find(params, key);
+    if (!v) {
+        *out = def;
+        return 0;
+    }
+    if (*v < '0' || *v > '9') {
+        return -1;
+    }
+    long val = 0;
+    while (*v >= '0' && *v <= '9') {
+        val = val * 10 + (*v - '0');
+        if (val > 100000) {
+            return -1;
+        }
+        v++;
+    }
+    if (*v == '.' || *v == 'e' || *v == 'E' || val < lo || val > hi) {
+        return -1;
+    }
+    *out = (int)val;
+    return 0;
+}
+
+static int handle_panel_confirm(const char *req_json, char *result_json, size_t cap) {
+    const char *params = j_get_params_obj(req_json);
+    if (!params) {
+        return -1;
+    }
+    char id[PANEL_ID_MAX + 1];
+    char title[PANEL_CF_TITLE_MAX + 1];
+    char text[PANEL_CF_TEXT_MAX + 1];
+    size_t id_len = 0;
+    int timeout_s = 60;
+    title[0] = '\0';
+    text[0] = '\0';
+
+    const char *v = j_obj_find(params, "id");
+    if (!v || !j_parse_string(v, id, PANEL_ID_MAX, &id_len) || !is_valid_tile_id(id, id_len)) {
+        return -1;
+    }
+    v = j_obj_find(params, "title");
+    if (v && !j_parse_string(v, title, PANEL_CF_TITLE_MAX, NULL)) {
+        return -1;
+    }
+    v = j_obj_find(params, "text");
+    if (v && !j_parse_string(v, text, PANEL_CF_TEXT_MAX, NULL)) {
+        return -1;
+    }
+    if (parse_int_param(params, "timeout_s", 5, 300, 60, &timeout_s) != 0) {
+        return -1;
+    }
+
+    if (!panel_ui_lock(-1)) {
+        return -1;
+    }
+    int n;
+    if (s_cf_active) {
+        n = snprintf(result_json, cap, "{\"ok\":false,\"busy\":true,\"pending\":\"%s\"}", s_cf_id);
+        panel_ui_unlock();
+        return (n > 0 && (size_t)n < cap) ? 1 : -1;
+    }
+    snprintf(s_cf_id, sizeof(s_cf_id), "%s", id);
+    lv_label_set_text(s_cf_title, title[0] ? title : "Approve this action?");
+    lv_label_set_text(s_cf_text, text);
+    s_cf_remaining = timeout_s;
+    confirm_update_count_locked();
+    s_cf_active = true;
+    lv_obj_remove_flag(s_cf_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_timer_reset(s_cf_timer);
+    lv_timer_resume(s_cf_timer);
+    panel_ui_unlock();
+
+    n = snprintf(result_json, cap, "{\"ok\":true,\"id\":\"%s\",\"timeout_s\":%d}", id, timeout_s);
+    return (n > 0 && (size_t)n < cap) ? 1 : -1;
+}
+
+static int handle_panel_confirm_cancel(const char *req_json, char *result_json, size_t cap) {
+    const char *params = j_get_params_obj(req_json);
+    if (!params) {
+        return -1;
+    }
+    char id[PANEL_ID_MAX + 1];
+    size_t id_len = 0;
+    const char *v = j_obj_find(params, "id");
+    if (!v || !j_parse_string(v, id, PANEL_ID_MAX, &id_len) || !is_valid_tile_id(id, id_len)) {
+        return -1;
+    }
+    if (!panel_ui_lock(-1)) {
+        return -1;
+    }
+    bool cancelled = false;
+    if (s_cf_active && strcmp(s_cf_id, id) == 0) {
+        confirm_close_locked("cancelled");
+        cancelled = true;
+    }
+    panel_ui_unlock();
+    int n = snprintf(result_json, cap, "{\"ok\":true,\"cancelled\":%s}", cancelled ? "true" : "false");
+    return (n > 0 && (size_t)n < cap) ? 1 : -1;
+}
+
+static bool valid_device_state(const char *s) {
+    return strcmp(s, "online") == 0 || strcmp(s, "offline") == 0 || strcmp(s, "busy") == 0 ||
+           strcmp(s, "error") == 0 || strcmp(s, "unknown") == 0;
+}
+
+static int handle_panel_set_devices(const char *req_json, char *result_json, size_t cap) {
+    const char *params = j_get_params_obj(req_json);
+    if (!params) {
+        return -1;
+    }
+    char title[PANEL_CF_TITLE_MAX + 1];
+    bool has_title = false;
+    const char *v = j_obj_find(params, "title");
+    if (v) {
+        if (!j_parse_string(v, title, PANEL_CF_TITLE_MAX, NULL)) {
+            return -1;
+        }
+        has_title = true;
+    }
+    const char *av = j_obj_find(params, "devices");
+    if (!av || *av != '[') {
+        return -1;
+    }
+    static device_model_t parsed[PANEL_MAX_DEVICES];
+    int count = 0;
+    const char *p = j_skip_ws(av + 1);
+    if (*p != ']') {
+        for (;;) {
+            if (*p != '{' || count >= PANEL_MAX_DEVICES) {
+                return -1;
+            }
+            device_model_t *d = &parsed[count];
+            memset(d, 0, sizeof(*d));
+            size_t len = 0;
+            v = j_obj_find(p, "id");
+            if (!v || !j_parse_string(v, d->id, PANEL_ID_MAX, &len) || !is_valid_tile_id(d->id, len)) {
+                return -1;
+            }
+            for (int k = 0; k < count; k++) {
+                if (strcmp(parsed[k].id, d->id) == 0) {
+                    return -1;
+                }
+            }
+            v = j_obj_find(p, "name");
+            len = 0;
+            if (!v || !j_parse_string(v, d->name, PANEL_DEV_NAME_MAX, &len) || len == 0) {
+                return -1;
+            }
+            v = j_obj_find(p, "kind");
+            if (v && !j_parse_string(v, d->kind, PANEL_DEV_KIND_MAX, NULL)) {
+                return -1;
+            }
+            v = j_obj_find(p, "detail");
+            if (v && !j_parse_string(v, d->detail, PANEL_DEV_DETAIL_MAX, NULL)) {
+                return -1;
+            }
+            v = j_obj_find(p, "state");
+            if (!v || !j_parse_string(v, d->state, sizeof(d->state) - 1, NULL) || !valid_device_state(d->state)) {
+                return -1;
+            }
+            count++;
+            p = j_skip_value(p, 0);
+            if (!p) {
+                return -1;
+            }
+            p = j_skip_ws(p);
+            if (*p == ',') {
+                p = j_skip_ws(p + 1);
+                continue;
+            }
+            if (*p == ']') {
+                break;
+            }
+            return -1;
+        }
+    }
+
+    if (!panel_ui_lock(-1)) {
+        return -1;
+    }
+    if (has_title) {
+        snprintf(s_dev_title, sizeof(s_dev_title), "%s", title[0] ? title : "Devices");
+    }
+    s_dev_count = count;
+    for (int i = 0; i < PANEL_MAX_DEVICES; i++) {
+        if (i < count) {
+            s_devices[i] = parsed[i];
+            lv_obj_set_style_bg_color(s_dev_dots[i], lv_color_hex(device_state_color(s_devices[i].state)),
+                                      LV_PART_MAIN);
+            lv_label_set_text(s_dev_names[i], s_devices[i].name);
+            lv_label_set_text(s_dev_kinds[i], s_devices[i].kind);
+            lv_label_set_text(s_dev_details[i], s_devices[i].detail);
+            lv_obj_remove_flag(s_dev_rows[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_dev_rows[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (count == 0) {
+        lv_obj_remove_flag(s_dev_empty, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_dev_empty, LV_OBJ_FLAG_HIDDEN);
+    }
+    apply_view_locked();
+    panel_ui_unlock();
+    int n = snprintf(result_json, cap, "{\"ok\":true,\"devices\":%d}", count);
+    return (n > 0 && (size_t)n < cap) ? 1 : -1;
+}
+
+static int handle_panel_set_view(const char *req_json, char *result_json, size_t cap) {
+    const char *params = j_get_params_obj(req_json);
+    if (!params) {
+        return -1;
+    }
+    char view[12];
+    const char *v = j_obj_find(params, "view");
+    if (!v || !j_parse_string(v, view, sizeof(view) - 1, NULL)) {
+        return -1;
+    }
+    int want;
+    if (strcmp(view, "tiles") == 0) {
+        want = 0;
+    } else if (strcmp(view, "devices") == 0) {
+        want = 1;
+    } else {
+        return -1;
+    }
+    if (!panel_ui_lock(-1)) {
+        return -1;
+    }
+    s_view = want;
+    apply_view_locked();
+    panel_ui_unlock();
+    int n = snprintf(result_json, cap, "{\"ok\":true,\"view\":\"%s\"}", view);
+    return (n > 0 && (size_t)n < cap) ? 1 : -1;
+}
+
 int panel_ui_handle_rpc(void *ctx, const char *method, const char *req_json,
                         char *result_json, size_t cap) {
     (void)ctx;
@@ -843,6 +1415,18 @@ int panel_ui_handle_rpc(void *ctx, const char *method, const char *req_json,
     }
     if (strcmp(method, "panel.status") == 0) {
         return handle_panel_status(req_json, result_json, cap);
+    }
+    if (strcmp(method, "panel.confirm") == 0) {
+        return handle_panel_confirm(req_json, result_json, cap);
+    }
+    if (strcmp(method, "panel.confirm_cancel") == 0) {
+        return handle_panel_confirm_cancel(req_json, result_json, cap);
+    }
+    if (strcmp(method, "panel.set_devices") == 0) {
+        return handle_panel_set_devices(req_json, result_json, cap);
+    }
+    if (strcmp(method, "panel.set_view") == 0) {
+        return handle_panel_set_view(req_json, result_json, cap);
     }
     return 0;
 }

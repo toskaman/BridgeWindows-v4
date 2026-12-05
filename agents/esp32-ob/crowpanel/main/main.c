@@ -164,6 +164,16 @@ static void lvgl_tick_cb(void *arg) {
     lv_tick_inc(LVGL_TICK_PERIOD_MS);
 }
 
+static i2c_master_dev_handle_t s_stc_dev = NULL;
+
+/* One-byte command to the STC8 helper MCU (backlight, speaker power, touch recovery). */
+esp_err_t board_stc_cmd(uint8_t cmd) {
+    if (!s_stc_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return i2c_master_transmit(s_stc_dev, &cmd, 1, 100);
+}
+
 static void board_i2c_and_touch_init(void) {
     const i2c_master_bus_config_t bus_cfg = {
         .i2c_port = I2C_PORT,
@@ -188,6 +198,7 @@ static void board_i2c_and_touch_init(void) {
     };
     i2c_master_dev_handle_t stc_dev = NULL;
     if (i2c_master_bus_add_device(i2c_bus, &stc_cfg, &stc_dev) == ESP_OK) {
+        s_stc_dev = stc_dev;
         const uint8_t cmd_pwr = STC_CMD_PANEL_PWR;
         const uint8_t cmd_bl = STC_CMD_BL_ON;
         (void)i2c_master_transmit(stc_dev, &cmd_pwr, 1, 100);
@@ -279,6 +290,7 @@ static esp_lcd_panel_handle_t board_rgb_panel_init(void) {
 
 #include <string.h>
 #include "wm_probe.h"
+#include "audio.h"
 
 static int ext_dispatch(void *ctx, const char *method, const char *req_json,
                         char *result_json, size_t cap) {
@@ -287,6 +299,9 @@ static int ext_dispatch(void *ctx, const char *method, const char *req_json,
     }
     if (method && strcmp(method, "wm.passthrough") == 0) {
         return wm_passthrough_handle_rpc(ctx, method, req_json, result_json, cap);
+    }
+    if (method && strncmp(method, "audio.", 6) == 0) {
+        return audio_handle_rpc(ctx, method, req_json, result_json, cap);
     }
     return panel_ui_handle_rpc(ctx, method, req_json, result_json, cap);
 }
