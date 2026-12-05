@@ -22,6 +22,13 @@ typedef unsigned long (*ob_millis_fn)(void *ctx);
 typedef void (*ob_nonce_fn)(void *ctx, char out32[33]);
 typedef int (*ob_ext_fn)(void *ctx, const char *method, const char *req_json, char *result_json, size_t cap);
 
+#ifdef OB_SEALED_V5
+/* v5 sealed channel (X25519 + XChaCha20-Poly1305, see sealed_v5.h at the repository root).
+ * Builds that define OB_SEALED_V5 compile ../../sealed_v5.c and third_party/monocypher too. */
+#include "sealed_v5.h"
+typedef void (*ob_rand_fn)(void *ctx, unsigned char *buf, size_t n);
+#endif
+
 typedef struct {
     ob_read_fn read;
     ob_write_fn write;
@@ -35,9 +42,17 @@ typedef struct {
     unsigned long start_ms;
     ob_ext_fn ext;
     int recv_timeout_ms;
+#ifdef OB_SEALED_V5
+    ob_rand_fn rand;        /* cryptographic random bytes; required to offer v5 */
+    int offer_sealed;       /* 1: offer "sealed":"v5" in agent.hello */
+    int require_sealed;     /* 1: also send enc_required and refuse a plain channel */
+    int sealed;             /* set by ob_handshake: 1 when the v5 channel is up */
+    sv5_session sv5;
+#endif
 } ob_agent_t;
 
-/* Full mutual handshake. Returns 0 on AUTH_OK, nonzero on failure. */
+/* Full mutual handshake, upgraded to the v5 sealed channel when both sides offer it.
+ * Returns 0 on AUTH_OK, nonzero on failure. */
 int ob_handshake(ob_agent_t *a, const char *agent_id, const char *psk);
 
 /* Serve up to max_requests RPCs (sys.ping, sys.diag, exec.run allowlist).

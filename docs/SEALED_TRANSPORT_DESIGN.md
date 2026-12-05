@@ -53,7 +53,11 @@ IMPLEMENTATION STATUS (5 Dec 2026):
   Windows 11 (5 Dec) the x64, x86 and XP-toolchain builds each passed
   `--selftest`, sealed RPCs, the capture check, a `--require-sealed` master
   and the tamper check.
-- Not done yet: the ESP32 agents, the XP/Win7 QEMU re-proof of the legacy
+- ESP32: the shared ESP32 core (`agents/esp32-ob/proto`) offers v5 when built with `OB_SEALED_V5`; the
+  CrowPanel firmware does. Tested on the host against the real bridge (sealed RPCs, a plain agent refused
+  by a `--require-sealed` bridge) and on the real CrowPanel on 6 Dec (sealed channel with an OpenBridge
+  master that requires it, sys.ping p50 19.5 ms). The other ESP32 builds (Arduino) are still v4.
+- Not done yet: the Arduino ESP32 builds, the XP/Win7 QEMU re-proof of the legacy
   build on its real target OS, and the 24 h soak. Session-id receipts in RPC
   replies are not implemented.
 - Known gap against "no silent downgrade": the `sealed` offer in the hello is

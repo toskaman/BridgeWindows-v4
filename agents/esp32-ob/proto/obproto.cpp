@@ -184,6 +184,12 @@ static int recv_obj(ob_agent_t *a, char *out, size_t cap, int timeout_ms) {
     return 0;
 }
 
+/* Wire buffers for one session frame each way. A session is either v4 (base64 envelope) or v5 (sealed
+ * record), never both, so the sealed path reuses them: no extra RAM on small targets. */
+#define OB_WIRE_BUF (OB_JSON_MAX * 2 + 128)
+static char g_rx_frame[OB_WIRE_BUF];
+static char g_tx_frame[OB_WIRE_BUF];
+
 /* ---------- crypto helpers ---------- */
 
 static void hmac_parts_hex(const char *psk, const char **parts, int n, char out[65]) {
@@ -207,6 +213,125 @@ static int hexeq(const char *a, const char *b) {
     return diff == 0;
 }
 
+#ifdef OB_SEALED_V5
+/* ---------- v5 sealed channel ---------- */
+
+static void hex_encode(const unsigned char *in, size_t n, char *out) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = hx[in[i] >> 4];
+        out[2 * i + 1] = hx[in[i] & 15];
+    }
+    out[2 * n] = 0;
+}
+
+static int hex_decode(const char *in, unsigned char *out, size_t n) {
+    if (strlen(in) != 2 * n)
+        return -1;
+    for (size_t i = 0; i < 2 * n; i++) {
+        char c = in[i];
+        int v = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+        if (v < 0)
+            return -1;
+        if (i % 2 == 0)
+            out[i / 2] = (unsigned char)(v << 4);
+        else
+            out[i / 2] |= (unsigned char)v;
+    }
+    return 0;
+}
+
+static void wipe(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--)
+        *v++ = 0;
+}
+
+/* Initiator side of the v5 handshake (sealed.hello -> sealed.answer -> sealed.finish), run right after
+ * auth.confirm when the master answered channel "sealed". Fails closed: any error drops the link. */
+static int sealed_handshake(ob_agent_t *a) {
+    unsigned char na[16], ea[32], psk32[32];
+    unsigned char msg1[SV5_MSG1_LEN], msg2[SV5_MSG2_LEN], msg3[SV5_MSG3_LEN];
+    char hexbuf[SV5_MSG2_LEN * 2 + 1], frame[512], tmp[64];
+    sv5_init_state st;
+    int rc = -1;
+    memset(&st, 0, sizeof(st));
+    a->rand(a->ctx, na, sizeof(na));
+    a->rand(a->ctx, ea, sizeof(ea));
+    sv5_psk_from_token(a->psk, psk32);
+    do {
+        if (sv5_hello_a(psk32, na, ea, &st, msg1) != 0)
+            break;
+        hex_encode(msg1, sizeof(msg1), hexbuf);
+        snprintf(frame, sizeof(frame),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"sealed.hello\",\"params\":{\"m\":\"%s\"}}", hexbuf);
+        if (send_obj(a, frame) < 0)
+            break;
+        if (recv_obj(a, frame, sizeof(frame), 10000) < 0)
+            break;
+        if (json_get_str(frame, "method", tmp, sizeof(tmp)) < 0 || strcmp(tmp, "sealed.answer") != 0)
+            break;
+        if (json_get_str(frame, "m", hexbuf, sizeof(hexbuf)) < 0 || hex_decode(hexbuf, msg2, sizeof(msg2)) < 0)
+            break;
+        if (sv5_finish_a(psk32, (const uint8_t *)a->agent_id, strlen(a->agent_id), &st, msg2, &a->sv5, msg3) != 0)
+            break;
+        hex_encode(msg3, sizeof(msg3), hexbuf);
+        snprintf(frame, sizeof(frame),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"sealed.finish\",\"params\":{\"m\":\"%s\"}}", hexbuf);
+        if (send_obj(a, frame) < 0)
+            break;
+        a->sealed = 1;
+        rc = 0;
+    } while (0);
+    wipe(na, sizeof(na));
+    wipe(ea, sizeof(ea));
+    wipe(psk32, sizeof(psk32));
+    wipe(&st, sizeof(st));
+    if (rc != 0)
+        sv5_wipe(&a->sv5);
+    return rc;
+}
+
+static int send_sealed(ob_agent_t *a, const char *inner) {
+    size_t pt = strlen(inner), n = pt + SV5_OVERHEAD;
+    unsigned char hdr[4];
+    if (pt == 0 || n > OB_FRAME_MAX)
+        return -1;
+    unsigned char *rec = (unsigned char *)g_tx_frame;
+    if (sv5_seal(&a->sv5, (const uint8_t *)inner, pt, rec) != 0)
+        return -1;
+    hdr[0] = (unsigned char)((n >> 24) & 255);
+    hdr[1] = (unsigned char)((n >> 16) & 255);
+    hdr[2] = (unsigned char)((n >> 8) & 255);
+    hdr[3] = (unsigned char)(n & 255);
+    if (write_full(a, hdr, 4) < 0)
+        return -1;
+    return write_full(a, rec, (int)n) < 0 ? -1 : 0;
+}
+
+static int recv_sealed(ob_agent_t *a, char *inner, size_t cap, int timeout_ms) {
+    unsigned char hdr[4];
+    unsigned n;
+    size_t pt;
+    if (read_full(a, hdr, 4, timeout_ms) < 0)
+        return -1;
+    n = ((unsigned)hdr[0] << 24) | ((unsigned)hdr[1] << 16) | ((unsigned)hdr[2] << 8) | hdr[3];
+    if (n <= SV5_OVERHEAD || n > OB_FRAME_MAX)
+        return -1;
+    pt = n - SV5_OVERHEAD;
+    if (pt + 1 > cap)
+        return -1;
+    if (read_full(a, (unsigned char *)g_rx_frame, (int)n, timeout_ms) < 0)
+        return -1;
+    if (sv5_open(&a->sv5, (const uint8_t *)g_rx_frame, n, (uint8_t *)inner) != 0)
+        return -1; /* bad tag, replay, reorder: drop the link */
+    inner[pt] = 0;
+    if (strlen(inner) != pt)
+        return -1;
+    return 0;
+}
+#endif
+
 /* ---------- handshake ---------- */
 
 int ob_handshake(ob_agent_t *a, const char *agent_id, const char *psk) {
@@ -225,11 +350,20 @@ int ob_handshake(ob_agent_t *a, const char *agent_id, const char *psk) {
     a->start_ms = a->millis(a->ctx);
 
     json_escape(a->agent_id, esc, sizeof(esc));
-    snprintf(frame, sizeof(frame),
-             "{\"jsonrpc\":\"2.0\",\"method\":\"agent.hello\",\"params\":{"
-             "\"version\":\"4.0.0\",\"arch\":\"xtensa-esp32\",\"pid\":1,"
-             "\"agent_id\":\"%s\",\"agent_nonce\":\"%s\"}}",
-             esc, a->agent_nonce);
+    {
+        const char *offer = "";
+#ifdef OB_SEALED_V5
+        a->sealed = 0;
+        sv5_wipe(&a->sv5);
+        if (a->offer_sealed && a->rand)
+            offer = a->require_sealed ? ",\"sealed\":\"v5\",\"enc_required\":true" : ",\"sealed\":\"v5\"";
+#endif
+        snprintf(frame, sizeof(frame),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"agent.hello\",\"params\":{"
+                 "\"version\":\"4.0.0\",\"arch\":\"xtensa-esp32\",\"pid\":1,"
+                 "\"agent_id\":\"%s\",\"agent_nonce\":\"%s\"%s}}",
+                 esc, a->agent_nonce, offer);
+    }
     if (send_obj(a, frame) < 0)
         return -2;
     if (recv_obj(a, frame, sizeof(frame), 10000) < 0)
@@ -263,6 +397,17 @@ int ob_handshake(ob_agent_t *a, const char *agent_id, const char *psk) {
     hmac_parts_hex(a->psk, cp, 3, my_hmac);
     if (!hexeq(peer_hmac, my_hmac))
         return -10;
+#ifdef OB_SEALED_V5
+    {
+        char channel[16];
+        int is_sealed = json_get_str(frame, "channel", channel, sizeof(channel)) == 0 &&
+                        strcmp(channel, "sealed") == 0;
+        if (is_sealed && a->offer_sealed && a->rand)
+            return sealed_handshake(a) == 0 ? 0 : -12;
+        if (a->require_sealed)
+            return -11; /* the master refused the sealed channel */
+    }
+#endif
     /* sesskey = sha256(psk || agent_nonce || master_nonce) */
     {
         ob_sha256_t c;
@@ -283,8 +428,8 @@ int ob_handshake(ob_agent_t *a, const char *agent_id, const char *psk) {
 static int send_wrapped(ob_agent_t *a, const char *inner) {
     /* body_b64 over the inner JSON; server uses compact sort_keys, but it
      * verifies OUR mac with OUR bytes, so any stable encoding works. */
-    static char b64[OB_JSON_MAX * 2];
-    static char frame[OB_JSON_MAX * 2 + 128];
+    static char b64[(OB_JSON_MAX + 2) / 3 * 4 + 8]; /* base64 of at most OB_JSON_MAX bytes */
+    char *frame = g_tx_frame;
     char mac[65];
     const unsigned char *pp[1];
     size_t pl[1], n;
@@ -297,27 +442,37 @@ static int send_wrapped(ob_agent_t *a, const char *inner) {
     ob_hmac_sha256_hex(a->sesskey, 32, pp, pl, 1, mac);
     if (getenv("OB_DEBUG"))
         fprintf(stderr, "B64: %s\nMAC: %s\n", b64, mac);
-    snprintf(frame, sizeof(frame), "{\"v\":4,\"body_b64\":\"%s\",\"mac\":\"%s\"}", b64, mac);
+    snprintf(frame, sizeof(g_tx_frame), "{\"v\":4,\"body_b64\":\"%s\",\"mac\":\"%s\"}", b64, mac);
     return send_obj(a, frame);
 }
 
 static int recv_wrapped(ob_agent_t *a, char *inner, size_t cap, int timeout_ms) {
-    static char frame[OB_JSON_MAX * 2 + 128];
-    char b64[OB_JSON_MAX * 2], mac[128], expect[65];
+    /* The base64 body is MACed and decoded in place inside the receive buffer: copying it out would need
+     * another ~24 KB of stack on top of ob_serve's request and reply buffers. */
+    char *frame = g_rx_frame;
+    char mac[128], expect[65];
     const unsigned char *pp[1];
-    size_t pl[1], n;
-    if (recv_obj(a, frame, sizeof(frame), timeout_ms) < 0)
+    size_t pl[1], n, blen;
+    char *b64, *end;
+    if (recv_obj(a, frame, sizeof(g_rx_frame), timeout_ms) < 0)
         return -1;
-    if (json_get_str(frame, "body_b64", b64, sizeof(b64)) < 0)
-        return -2;
     if (json_get_str(frame, "mac", mac, sizeof(mac)) < 0)
         return -3;
+    b64 = (char *)json_find(frame, "body_b64");
+    if (!b64 || *b64 != '"')
+        return -2;
+    b64++;
+    end = strchr(b64, '"');
+    if (!end)
+        return -2;
+    *end = 0; /* base64 has no escapes: the raw value is the MACed string */
+    blen = (size_t)(end - b64);
     pp[0] = (const unsigned char *)b64;
-    pl[0] = strlen(b64);
+    pl[0] = blen;
     ob_hmac_sha256_hex(a->sesskey, 32, pp, pl, 1, expect);
     if (!hexeq(mac, expect))
         return -4;
-    n = ob_b64_decode(b64, strlen(b64), (unsigned char *)inner, cap - 1);
+    n = ob_b64_decode(b64, blen, (unsigned char *)inner, cap - 1);
     if (n == (size_t)-1)
         return -5;
     inner[n] = 0;
@@ -335,7 +490,15 @@ int ob_serve(ob_agent_t *a, int max_requests) {
     (void)g_uptime_base;
     while (served < max_requests) {
         unsigned long up;
-        if (recv_wrapped(a, inner, sizeof(inner), a->recv_timeout_ms > 0 ? a->recv_timeout_ms : 15000) < 0)
+        int rto = a->recv_timeout_ms > 0 ? a->recv_timeout_ms : 15000;
+        int rr;
+#ifdef OB_SEALED_V5
+        if (a->sealed)
+            rr = recv_sealed(a, inner, sizeof(inner), rto);
+        else
+#endif
+            rr = recv_wrapped(a, inner, sizeof(inner), rto);
+        if (rr < 0)
             return served > 0 ? served : -1;
         if (json_get_str(inner, "method", method, sizeof(method)) < 0)
             return served > 0 ? served : -2;
@@ -427,8 +590,17 @@ int ob_serve(ob_agent_t *a, int max_requests) {
             ob_hex32(a->sesskey, sk);
             fprintf(stderr, "SESSKEY: %s\n", sk);
         }
-        if (send_wrapped(a, reply) < 0)
-            return served > 0 ? served : -5;
+        {
+            int sr;
+#ifdef OB_SEALED_V5
+            if (a->sealed)
+                sr = send_sealed(a, reply);
+            else
+#endif
+                sr = send_wrapped(a, reply);
+            if (sr < 0)
+                return served > 0 ? served : -5;
+        }
         served++;
     }
     return served;
