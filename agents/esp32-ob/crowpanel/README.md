@@ -58,6 +58,7 @@ next marker after a link drop instead of exiting.
 | `panel.set_state` | `id`, `state` | `{"ok":true}`; unknown id gives an "invalid params" error |
 | `panel.poll` | none | `{"events":[{id,seq,ms}]}` (taps since the last poll; 32 kept, `"dropped":true` if more) |
 | `panel.status` | `text` (64 characters max) | `{"ok":true}` |
+| `wm.probe` | none | Diagnostic for the wireless-module header (ESP32-H2 / C6): listens and sends an OpenThread CLI line and a Spinel request on GPIO19/20 at 115200 and 460800 baud, returns byte counts, the first bytes and a verdict (`spinel`, `cli`, `bytes`, `silent`). Takes about 6 s; the panel does not answer other calls meanwhile. |
 
 Tile ids are 1 to 24 characters from `a-z 0-9 _ -`, labels 24 characters, states 16. A tile whose state
 is `on` is drawn in the accent colour. `sys.ping`, `sys.diag` and the restricted `exec.run` allowlist of

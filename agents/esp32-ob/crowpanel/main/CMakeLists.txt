@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "panel_ui.c" "../../proto/obproto.cpp" "../../proto/sha256.cpp"
+    SRCS "main.c" "panel_ui.c" "wm_probe.c" "../../proto/obproto.cpp" "../../proto/sha256.cpp"
     INCLUDE_DIRS "." "../../proto"
     REQUIRES esp_lcd esp_driver_uart esp_driver_i2c esp_timer driver
 )

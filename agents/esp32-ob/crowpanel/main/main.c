@@ -277,6 +277,17 @@ static esp_lcd_panel_handle_t board_rgb_panel_init(void) {
 
 /* ---------- FreeRTOS tasks ---------- */
 
+#include <string.h>
+#include "wm_probe.h"
+
+static int ext_dispatch(void *ctx, const char *method, const char *req_json,
+                        char *result_json, size_t cap) {
+    if (method && strcmp(method, "wm.probe") == 0) {
+        return wm_probe_handle_rpc(ctx, method, req_json, result_json, cap);
+    }
+    return panel_ui_handle_rpc(ctx, method, req_json, result_json, cap);
+}
+
 static void lvgl_task(void *arg) {
     (void)arg;
     for (;;) {
@@ -325,7 +336,7 @@ static void proto_task(void *arg) {
     g_agent.millis = idf_millis;
     g_agent.nonce = idf_nonce;
     g_agent.ctx = NULL;
-    g_agent.ext = panel_ui_handle_rpc;
+    g_agent.ext = ext_dispatch;
     g_agent.recv_timeout_ms = 60000;
 
     bool first_attempt = true;
