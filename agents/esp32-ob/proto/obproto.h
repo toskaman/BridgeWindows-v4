@@ -20,6 +20,7 @@ typedef int (*ob_read_fn)(void *ctx, unsigned char *buf, int len, int timeout_ms
 typedef int (*ob_write_fn)(void *ctx, const unsigned char *buf, int len);
 typedef unsigned long (*ob_millis_fn)(void *ctx);
 typedef void (*ob_nonce_fn)(void *ctx, char out32[33]);
+typedef int (*ob_ext_fn)(void *ctx, const char *method, const char *req_json, char *result_json, size_t cap);
 
 typedef struct {
     ob_read_fn read;
@@ -32,6 +33,8 @@ typedef struct {
     unsigned char sesskey[32];
     char agent_nonce[33];
     unsigned long start_ms;
+    ob_ext_fn ext;
+    int recv_timeout_ms;
 } ob_agent_t;
 
 /* Full mutual handshake. Returns 0 on AUTH_OK, nonzero on failure. */

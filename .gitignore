@@ -7,6 +7,10 @@ _to_delete/
 agents/esp32-ob/idf/build/
 agents/esp32-ob/idf/sdkconfig
 agents/esp32-ob/idf/sdkconfig.old
+agents/esp32-ob/crowpanel/build/
+agents/esp32-ob/crowpanel/managed_components/
+agents/esp32-ob/crowpanel/sdkconfig
+agents/esp32-ob/crowpanel/sdkconfig.old
 agents/esp32-ob/idf/dependencies.lock
 agents/esp32-ob/ob_esp32/build/
 agents/playdate-ob/game/build-arm/
