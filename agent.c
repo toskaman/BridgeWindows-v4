@@ -42,6 +42,7 @@
 
 #include "protocol.h"
 #include "gui.h"
+#include "sealed_v5.h"
 #if defined(_M_ARM64) || defined(__aarch64__)
 #define AGENT_ARCH "arm64"
 #elif defined(_WIN64)
@@ -316,6 +317,10 @@ static volatile LONG g_running = 1;
 /* GUI-visible connection state (BW_STATE_* in gui.h; network thread writes, GUI reads) */
 static volatile LONG g_conn_state = BW_STATE_IDLE;
 static uint64_t g_session_start_tick = 0;
+/* v5 sealed channel (docs/SEALED_TRANSPORT_DESIGN.md). g_sv5 is only touched under g_send_lock once sealed. */
+static sv5_session g_sv5;
+static volatile LONG g_sealed = 0;
+static bool g_require_sealed = false;
 static uint64_t g_reconnect_count = 0;
 static uint64_t g_boot_tick = 0;
 static char g_last_error[128] = "";
@@ -704,6 +709,21 @@ cleanup:
     return ok;
 }
 #endif /* AGENT_LEGACY_XP */
+
+/* Key material for the v5 handshake: OS CSPRNG only, fail closed (no time/pid fallback like capi_rng). */
+#ifdef AGENT_LEGACY_XP
+static bool rand_bytes(unsigned char *out, size_t n) {
+    HCRYPTPROV hProv = 0;
+    if (!CryptAcquireContextA(&hProv, NULL, MS_DEF_PROV_A, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) return false;
+    BOOL ok = CryptGenRandom(hProv, (DWORD)n, out);
+    CryptReleaseContext(hProv, 0);
+    return ok ? true : false;
+}
+#else
+static bool rand_bytes(unsigned char *out, size_t n) {
+    return NT_SUCCESS(BCryptGenRandom(NULL, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+}
+#endif
 
 #ifdef AGENT_LEGACY_XP
 static bool gen_hex_nonce(char out33[33]) {
@@ -4885,6 +4905,127 @@ static bool recv_json_frame(SOCKET s, char **out_json) {
     return true;
 }
 
+/* ---------- v5 sealed channel helpers ---------- */
+
+static void sv5_bytes_to_hex(const uint8_t *in, size_t n, char *out) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2] = hx[(in[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hx[in[i] & 0x0f];
+    }
+    out[n * 2] = '\0';
+}
+
+/* Exactly 2*n lowercase hex characters, nothing else. */
+static bool sv5_hex_to_bytes(const char *hex, uint8_t *out, size_t n) {
+    if (!hex || strlen(hex) != n * 2) return false;
+    for (size_t i = 0; i < n * 2; i++) {
+        char c = hex[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char hi = hex[i * 2], lo = hex[i * 2 + 1];
+        uint8_t h = (uint8_t)(hi <= '9' ? hi - '0' : hi - 'a' + 10);
+        uint8_t l = (uint8_t)(lo <= '9' ? lo - '0' : lo - 'a' + 10);
+        out[i] = (uint8_t)((h << 4) | l);
+    }
+    return true;
+}
+
+/* Initiator side of the v5 handshake (sealed.hello -> sealed.answer -> sealed.finish).
+ * On success g_sv5 holds the session. Secrets are wiped on every path. */
+static bool sv5_agent_handshake(SOCKET s) {
+    uint8_t na[16], ea[32], psk32[32];
+    uint8_t msg1[SV5_MSG1_LEN], msg2[SV5_MSG2_LEN], msg3[SV5_MSG3_LEN];
+    sv5_init_state st;
+    bool ok = false;
+    memset(&st, 0, sizeof(st));
+    do {
+        if (!rand_bytes(na, sizeof(na)) || !rand_bytes(ea, sizeof(ea))) break;
+        sv5_psk_from_token(g_psk_token, psk32);
+        if (sv5_hello_a(psk32, na, ea, &st, msg1) != 0) break;
+
+        char hexbuf[SV5_MSG2_LEN * 2 + 1];
+        char frame[256];
+        sv5_bytes_to_hex(msg1, SV5_MSG1_LEN, hexbuf);
+        snprintf(frame, sizeof(frame),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"sealed.hello\",\"params\":{\"m\":\"%s\"}}", hexbuf);
+        if (!send_frame(s, frame)) break;
+        bw_flow_push(BW_FLOW_OUT, "sealed.hello", strlen(frame));
+
+        char *ans = NULL;
+        if (!recv_json_frame(s, &ans)) break;
+        bw_flow_push(BW_FLOW_IN, "sealed.answer", strlen(ans));
+        char *ans_method = json_get_string(ans, "method");
+        char *m2 = json_get_string(ans, "m");
+        bool ans_ok = ans_method && strcmp(ans_method, "sealed.answer") == 0 && sv5_hex_to_bytes(m2, msg2, SV5_MSG2_LEN);
+        if (ans_method) free(ans_method);
+        if (m2) free(m2);
+        free(ans);
+        if (!ans_ok) break;
+
+        if (sv5_finish_a(psk32, (const uint8_t *)g_agent_id, strlen(g_agent_id), &st, msg2, &g_sv5, msg3) != 0) break;
+        sv5_bytes_to_hex(msg3, SV5_MSG3_LEN, hexbuf);
+        snprintf(frame, sizeof(frame),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"sealed.finish\",\"params\":{\"m\":\"%s\"}}", hexbuf);
+        if (!send_frame(s, frame)) break;
+        bw_flow_push(BW_FLOW_OUT, "sealed.finish", strlen(frame));
+        ok = true;
+    } while (0);
+    SecureZeroMemory(na, sizeof(na));
+    SecureZeroMemory(ea, sizeof(ea));
+    SecureZeroMemory(psk32, sizeof(psk32));
+    SecureZeroMemory(&st, sizeof(st));
+    if (!ok) sv5_wipe(&g_sv5);
+    return ok;
+}
+
+/* Seal one reply and send it as u32 length + record. Sealing happens under g_send_lock so the
+ * record counters follow wire order. */
+static bool sv5_send_sealed(SOCKET s, const char *data, size_t len) {
+    if (len > SV5_MAX_PLAINTEXT || len + SV5_OVERHEAD > MAX_FRAME_SIZE) return false;
+    size_t rec_len = len + SV5_OVERHEAD;
+    uint8_t *rec = (uint8_t *)malloc(rec_len);
+    if (!rec) return false;
+    uint32_t net_len = htonl((uint32_t)rec_len);
+    EnterCriticalSection(&g_send_lock);
+    bool ok = sv5_seal(&g_sv5, (const uint8_t *)data, len, rec) == 0
+        && send_all(s, (const char *)&net_len, 4)
+        && send_all(s, (const char *)rec, rec_len);
+    LeaveCriticalSection(&g_send_lock);
+    free(rec);
+    return ok;
+}
+
+/* Read the rest of a sealed record whose 4-byte length prefix is already consumed.
+ * Returns a NUL-terminated JSON string (caller frees) or NULL on any failure. */
+static char *sv5_recv_sealed(SOCKET s, const uint8_t prefix[4], size_t *out_frame_bytes) {
+    uint32_t n = ntohl(*(const uint32_t *)prefix);
+    if (n < SV5_OVERHEAD || n > MAX_FRAME_SIZE) return NULL;
+    uint8_t *rec = (uint8_t *)malloc(n);
+    if (!rec) return NULL;
+    if (!recv_all(s, (char *)rec, n)) { free(rec); return NULL; }
+    size_t pt_len = (size_t)n - SV5_OVERHEAD;
+    char *pt = (char *)malloc(pt_len + 1);
+    if (!pt) { free(rec); return NULL; }
+    bool ok = sv5_open(&g_sv5, rec, n, (uint8_t *)pt) == 0;
+    free(rec);
+    if (ok) {
+        pt[pt_len] = '\0';
+        if (pt_len == 0 || memchr(pt, '\0', pt_len) != NULL) ok = false;
+    }
+    if (!ok) { free(pt); return NULL; }
+    if (out_frame_bytes) *out_frame_bytes = (size_t)n + 4;
+    return pt;
+}
+
+static void sv5_end_session(void) {
+    EnterCriticalSection(&g_send_lock);
+    sv5_wipe(&g_sv5);
+    InterlockedExchange(&g_sealed, 0);
+    LeaveCriticalSection(&g_send_lock);
+}
+
 static void run_reverse_session(SOCKET s, bool *trigger_exit) {
     /* Link is up but nothing is proven yet: the green CONNECTED banner only
      * fires after mutual auth below, so auth rejections never spam it. */
@@ -4897,8 +5038,9 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
     if (!gen_hex_nonce(agent_nonce)) return;
     char hello[768];
     snprintf(hello, sizeof(hello),
-             "{\"jsonrpc\":\"2.0\",\"method\":\"agent.hello\",\"params\":{\"version\":\"" BRIDGE_PROTOCOL_VERSION "\",\"arch\":\"" AGENT_ARCH "\",\"os\":\"windows\",\"pid\":%lu,\"agent_id\":\"%s\",\"agent_nonce\":\"%s\"}}",
-             (unsigned long)GetCurrentProcessId(), g_agent_id, agent_nonce);
+             "{\"jsonrpc\":\"2.0\",\"method\":\"agent.hello\",\"params\":{\"version\":\"" BRIDGE_PROTOCOL_VERSION "\",\"arch\":\"" AGENT_ARCH "\",\"os\":\"windows\",\"pid\":%lu,\"agent_id\":\"%s\",\"agent_nonce\":\"%s\",\"sealed\":\"v5\"%s}}",
+             (unsigned long)GetCurrentProcessId(), g_agent_id, agent_nonce,
+             g_require_sealed ? ",\"enc_required\":true" : "");
     if (!send_frame(s, hello)) return;
     bw_flow_push(BW_FLOW_OUT, "agent.hello", strlen(hello));
 
@@ -4932,6 +5074,9 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
     bw_flow_push(BW_FLOW_IN, "auth.confirm", strlen(cf));
     char *cf_method = json_get_string(cf, "method");
     char *peer_h = json_get_string(cf, "hmac");
+    char *cf_channel = json_get_string(cf, "channel");
+    bool want_sealed = cf_channel && strcmp(cf_channel, "sealed") == 0;
+    if (cf_channel) free(cf_channel);
     char rab2[32 + 32 + 64 + 1];
     snprintf(rab2, sizeof(rab2), "%s%s%s", master_nonce, agent_nonce, g_agent_id);
     char expect2[65];
@@ -4943,77 +5088,118 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
     free(peer_h);
     free(cf);
     if (!cf_ok) { free(master_nonce); bw_note_error("master auth failed"); return; }
-    if (!derive_sesskey(g_psk_token, agent_nonce, master_nonce, g_sesskey)) { free(master_nonce); bw_note_error("session key failed"); return; }
-    free(master_nonce);
+    InterlockedExchange(&g_sealed, 0);
+    if (want_sealed) {
+        free(master_nonce);
+        if (!sv5_agent_handshake(s)) {
+            agent_log(LOG_LVL_ERROR, "sealed handshake failed");
+            bw_note_error("sealed handshake failed");
+            return;
+        }
+        InterlockedExchange(&g_sealed, 1);
+    } else {
+        if (g_require_sealed) {
+            free(master_nonce);
+            agent_log(LOG_LVL_ERROR, "master refused sealed channel");
+            bw_note_error("master refused sealed channel");
+            return;
+        }
+        agent_log(LOG_LVL_WARN, "plain v4 channel: payloads are not encrypted");
+        if (!derive_sesskey(g_psk_token, agent_nonce, master_nonce, g_sesskey)) { free(master_nonce); bw_note_error("session key failed"); return; }
+        free(master_nonce);
+    }
     g_have_sess = true;
     g_session_start_tick = GetTickCount64();
     InterlockedExchange(&g_conn_state, BW_STATE_CONNECTED);
     bw_note_error("");
     agent_log(LOG_LVL_INFO, "Mutual auth complete as '%s'; session key derived.", g_agent_id);
-    agent_log(LOG_LVL_INFO, CLR_GREEN CLR_BOLD "[CONNECTED]" CLR_RESET " Connected to Master at %s:%u (Zero-latency queue ready)", g_master_host, (unsigned int)g_master_port); SetConsoleTitleA("Bridge Agent [CONNECTED - Ready]");
+    agent_log(LOG_LVL_INFO, CLR_GREEN CLR_BOLD "[CONNECTED]" CLR_RESET " Connected to Master at %s:%u channel=%s (Zero-latency queue ready)", g_master_host, (unsigned int)g_master_port,
+              InterlockedCompareExchange(&g_sealed, 0, 0) ? "sealed" : "plain"); SetConsoleTitleA("Bridge Agent [CONNECTED - Ready]");
 
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1 && !(*trigger_exit)) {
         uint8_t prefix[4];
         if (!recv_all(s, (char *)prefix, 4)) break;
 
-        /* Check for Binary Frame (0xBF) - only valid on this authenticated session */
-        if (prefix[0] == BRIDGE_BIN_MAGIC) {
-            if (!handle_bin_chunk(s, prefix)) {
+        char *sealed_req = NULL;
+        size_t sealed_frame_bytes = 0;
+        if (InterlockedCompareExchange(&g_sealed, 0, 0)) {
+            /* v5: every frame is a sealed record; raw binary chunks are refused on a sealed link. */
+            if (prefix[0] == BRIDGE_BIN_MAGIC) {
+                agent_log(LOG_LVL_ERROR, "sealed record rejected; dropping connection.");
                 break;
             }
-            continue;
+            sealed_req = sv5_recv_sealed(s, prefix, &sealed_frame_bytes);
+            if (!sealed_req) {
+                agent_log(LOG_LVL_ERROR, "sealed record rejected; dropping connection.");
+                break;
+            }
+            g_bytes_rx += sealed_frame_bytes;
         }
 
-        /* v4 envelope: {"v":4,"body_b64":"...","mac":"..."} */
-        uint32_t net_len = *(uint32_t *)prefix;
-        uint32_t len = ntohl(net_len);
-        if (len == 0 || len > MAX_FRAME_SIZE) {
-            agent_log(LOG_LVL_ERROR, "Invalid JSON-RPC frame length: %u", (unsigned int)len);
-            break;
-        }
+        char *req = NULL;
+        size_t frame_bytes = 0;
+        if (sealed_req) {
+            req = sealed_req;
+            frame_bytes = sealed_frame_bytes;
+        } else {
+            /* Check for Binary Frame (0xBF) - only valid on this authenticated session */
+            if (prefix[0] == BRIDGE_BIN_MAGIC) {
+                if (!handle_bin_chunk(s, prefix)) {
+                    break;
+                }
+                continue;
+            }
 
-        char *frame = (char *)malloc(len + 1);
-        if (!frame) break;
-        if (!recv_all(s, frame, len)) {
+            /* v4 envelope: {"v":4,"body_b64":"...","mac":"..."} */
+            uint32_t net_len = *(uint32_t *)prefix;
+            uint32_t len = ntohl(net_len);
+            if (len == 0 || len > MAX_FRAME_SIZE) {
+                agent_log(LOG_LVL_ERROR, "Invalid JSON-RPC frame length: %u", (unsigned int)len);
+                break;
+            }
+
+            char *frame = (char *)malloc(len + 1);
+            if (!frame) break;
+            if (!recv_all(s, frame, len)) {
+                free(frame);
+                break;
+            }
+            frame[len] = '\0';
+
+            frame_bytes = len;
+            g_bytes_rx += frame_bytes;
+
+            char *b64 = json_get_string(frame, "body_b64");
+            char *mac = json_get_string(frame, "mac");
+            int64_t v = json_get_int64(frame, "v", 0);
+            bool mac_ok = (v == 4 && b64 && mac);
+            char expect[65];
+            if (mac_ok) {
+                mac_ok = compute_hmac_sha256_hex(g_sesskey, 32, (unsigned char *)b64, strlen(b64), expect)
+                    && constant_time_eq(mac, expect);
+            }
+            if (!mac_ok) {
+                agent_log(LOG_LVL_ERROR, "Bad session MAC; dropping connection.");
+                if (b64) free(b64);
+                if (mac) free(mac);
+                free(frame);
+                break;
+            }
+            size_t inner_len = 0;
+            unsigned char *inner = b64_decode(b64, &inner_len);
+            free(b64);
+            free(mac);
             free(frame);
-            break;
+            if (!inner || inner_len == 0 || inner_len > MAX_FRAME_SIZE) {
+                if (inner) free(inner);
+                break;
+            }
+            req = (char *)malloc(inner_len + 1);
+            if (!req) { free(inner); break; }
+            memcpy(req, inner, inner_len);
+            req[inner_len] = '\0';
+            free(inner);
         }
-        frame[len] = '\0';
-
-        size_t frame_bytes = len;
-        g_bytes_rx += frame_bytes;
-
-        char *b64 = json_get_string(frame, "body_b64");
-        char *mac = json_get_string(frame, "mac");
-        int64_t v = json_get_int64(frame, "v", 0);
-        bool mac_ok = (v == 4 && b64 && mac);
-        char expect[65];
-        if (mac_ok) {
-            mac_ok = compute_hmac_sha256_hex(g_sesskey, 32, (unsigned char *)b64, strlen(b64), expect)
-                && constant_time_eq(mac, expect);
-        }
-        if (!mac_ok) {
-            agent_log(LOG_LVL_ERROR, "Bad session MAC; dropping connection.");
-            if (b64) free(b64);
-            if (mac) free(mac);
-            free(frame);
-            break;
-        }
-        size_t inner_len = 0;
-        unsigned char *inner = b64_decode(b64, &inner_len);
-        free(b64);
-        free(mac);
-        free(frame);
-        if (!inner || inner_len == 0 || inner_len > MAX_FRAME_SIZE) {
-            if (inner) free(inner);
-            break;
-        }
-        char *req = (char *)malloc(inner_len + 1);
-        if (!req) { free(inner); break; }
-        memcpy(req, inner, inner_len);
-        req[inner_len] = '\0';
-        free(inner);
-
         char *method = json_get_string(req, "method");
         int64_t id = json_get_int64(req, "id", 0);
         const char *short_method = method ? method : "UNKNOWN";
@@ -5040,22 +5226,27 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
             if (strcmp(short_method, "sys.ping") != 0 && strcmp(short_method, "exec.run") != 0) {
                 console_log_packet_tx(id, short_method, 0, elapsed, resp.len);
             }
-            size_t b64_len = 0;
-            char *b64out = (char *)b64_encode((const unsigned char *)resp.data, resp.len, &b64_len);
             bool ok = false;
-            if (b64out) {
-                char mhex[65];
-                if (compute_hmac_sha256_hex(g_sesskey, 32, (unsigned char *)b64out, b64_len, mhex)) {
-                    size_t env_cap = b64_len + 128;
-                    char *env = (char *)malloc(env_cap);
-                    if (env) {
-                        snprintf(env, env_cap, "{\"v\":4,\"body_b64\":\"%s\",\"mac\":\"%s\"}", b64out, mhex);
-                        ok = send_frame(s, env);
-                        if (ok) bw_flow_push(BW_FLOW_OUT, short_method, (uint64_t)resp.len);
-                        free(env);
+            if (InterlockedCompareExchange(&g_sealed, 0, 0)) {
+                ok = sv5_send_sealed(s, resp.data, resp.len);
+                if (ok) bw_flow_push(BW_FLOW_OUT, short_method, (uint64_t)resp.len);
+            } else {
+                size_t b64_len = 0;
+                char *b64out = (char *)b64_encode((const unsigned char *)resp.data, resp.len, &b64_len);
+                if (b64out) {
+                    char mhex[65];
+                    if (compute_hmac_sha256_hex(g_sesskey, 32, (unsigned char *)b64out, b64_len, mhex)) {
+                        size_t env_cap = b64_len + 128;
+                        char *env = (char *)malloc(env_cap);
+                        if (env) {
+                            snprintf(env, env_cap, "{\"v\":4,\"body_b64\":\"%s\",\"mac\":\"%s\"}", b64out, mhex);
+                            ok = send_frame(s, env);
+                            if (ok) bw_flow_push(BW_FLOW_OUT, short_method, (uint64_t)resp.len);
+                            free(env);
+                        }
                     }
+                    free(b64out);
                 }
-                free(b64out);
             }
             db_free(&resp);
             if (method) free(method);
@@ -5067,6 +5258,17 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
             if (method) free(method);
         }
 
+        if (InterlockedCompareExchange(&g_sealed, 0, 0)) {
+            uint64_t age_ms = GetTickCount64() - g_session_start_tick;
+            EnterCriticalSection(&g_send_lock);
+            uint64_t sealed_bytes = g_sv5.bytes_sent + g_sv5.bytes_received;
+            LeaveCriticalSection(&g_send_lock);
+            if (age_ms >= 24ULL * 60ULL * 60ULL * 1000ULL || sealed_bytes >= (1ULL << 30)) {
+                agent_log(LOG_LVL_INFO, "sealed session rotation");
+                break;
+            }
+        }
+
         if (*trigger_exit) {
             agent_log(LOG_LVL_INFO, "Self-update requested shutdown; closing current session.");
             Sleep(200);
@@ -5074,6 +5276,7 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
         }
     }
     g_have_sess = false;
+    sv5_end_session();
     agent_log(LOG_LVL_INFO, CLR_YELLOW "[SESSION END]" CLR_RESET " Session closed. Reconnecting..."); SetConsoleTitleA("Bridge Agent [RECONNECTING...]");
 }
 
@@ -5337,8 +5540,13 @@ int main(int argc, char *argv[]) {
                 printf("[SELFTEST] FAIL - HMAC-SHA256 vector mismatch: %s\n", hmac_hex);
                 return 103;
             }
+            if (sv5_selftest() != 0) {
+                WSACleanup();
+                printf("[SELFTEST] FAIL - sealed-v5\n");
+                return 104;
+            }
             WSACleanup();
-            printf("[SELFTEST] OK - SHA256=%s HMAC=%s\n", test_hex, hmac_hex);
+            printf("[SELFTEST] OK - SHA256=%s HMAC=%s SEALED_V5=PASS\n", test_hex, hmac_hex);
             return 0;
         } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             strncpy(g_master_host, argv[++i], sizeof(g_master_host) - 1);
@@ -5351,6 +5559,8 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "--agent-id") == 0 && i + 1 < argc) {
             strncpy(g_agent_id, argv[++i], sizeof(g_agent_id) - 1);
             g_agent_id[sizeof(g_agent_id) - 1] = '\0';
+        } else if (strcmp(argv[i], "--require-sealed") == 0) {
+            g_require_sealed = true;
         } else if (strcmp(argv[i], "--headless") == 0 || strcmp(argv[i], "--no-gui") == 0) {
             g_headless = true;
         } else if (strcmp(argv[i], "--upgraded-from") == 0 && i + 1 < argc) {
@@ -5358,6 +5568,11 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (!g_require_sealed) {
+        char rs[8] = "";
+        DWORD rn = GetEnvironmentVariableA("OPENBRIDGE_REQUIRE_SEALED", rs, sizeof(rs));
+        if (rn > 0 && rn < sizeof(rs) && strcmp(rs, "1") == 0) g_require_sealed = true;
+    }
     if (!g_psk_token[0]) {
         DWORD n = GetEnvironmentVariableA("BRIDGE_PSK", g_psk_token, sizeof(g_psk_token));
         if (n == 0 || n >= sizeof(g_psk_token)) g_psk_token[0] = '\0';
