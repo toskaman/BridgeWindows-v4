@@ -100,6 +100,18 @@ static void h_nonce(void *c, char out32[33]) {
     out32[32] = 0;
 }
 
+#ifdef OB_SEALED_V5
+static void h_rand(void *c, unsigned char *buf, size_t n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    (void)c;
+    if (!f || fread(buf, 1, n, f) != n) {
+        fprintf(stderr, "no random source\n");
+        exit(6);
+    }
+    fclose(f);
+}
+#endif
+
 static void h_emit(void *c, const char *line) {
     (void)c;
     printf("%s\n", line);
@@ -132,8 +144,17 @@ int main(int argc, char **argv) {
     struct hostent *he;
     int nreq = 1000000, r, served;
 
-    if (hasflag(argc, argv, "--selftest"))
-        return ob_selftest(h_emit, NULL);
+    if (hasflag(argc, argv, "--selftest")) {
+        int rc = ob_selftest(h_emit, NULL);
+#ifdef OB_SEALED_V5
+        if (rc == 0) {
+            if (sv5_selftest() != 0)
+                return 6;
+            h_emit(NULL, "SEALED_V5_OK");
+        }
+#endif
+        return rc;
+    }
     host = flag(argc, argv, "--host");
     port = flag(argc, argv, "--port");
     token = flag(argc, argv, "--token");
@@ -177,12 +198,20 @@ int main(int argc, char **argv) {
     a.millis = h_millis;
     a.nonce = h_nonce;
     a.ctx = &x;
+#ifdef OB_SEALED_V5
+    a.rand = h_rand;
+    a.offer_sealed = hasflag(argc, argv, "--sealed") || hasflag(argc, argv, "--require-sealed");
+    a.require_sealed = hasflag(argc, argv, "--require-sealed");
+#endif
     r = ob_handshake(&a, agent_id, token);
     if (r != 0) {
         fprintf(stderr, "handshake failed: %d\n", r);
         return 4;
     }
     printf("AUTH_OK %s\n", agent_id);
+#ifdef OB_SEALED_V5
+    printf("CHANNEL %s\n", a.sealed ? "sealed" : "plain");
+#endif
     fflush(stdout);
     served = ob_serve(&a, nreq);
     printf("SERVED %d\n", served);

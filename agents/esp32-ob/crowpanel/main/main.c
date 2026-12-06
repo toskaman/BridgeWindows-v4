@@ -67,7 +67,7 @@ static const char *const k_ob_psk = NULL;
 #define LVGL_TICK_PERIOD_MS   2
 #define LVGL_TASK_STACK       (8 * 1024)
 #define LVGL_TASK_PRIO        4
-#define PROTO_TASK_STACK      (48 * 1024)
+#define PROTO_TASK_STACK      (40 * 1024)  /* ob_serve keeps ~30 KB of request/reply buffers */
 #define PROTO_TASK_PRIO       5
 
 static ob_agent_t g_agent;
@@ -103,6 +103,13 @@ static void idf_nonce(void *ctx, char out32[33]) {
         }
     }
     out32[32] = '\0';
+}
+
+int g_v5_selftest = -99;
+
+static void idf_rand(void *ctx, unsigned char *buf, size_t n) {
+    (void)ctx;
+    esp_fill_random(buf, n);
 }
 
 static void emit_null(void *ctx, const char *line) {
@@ -337,6 +344,7 @@ static void proto_task(void *arg) {
     ESP_ERROR_CHECK(uart_driver_install(V4_UART, 4096, 2048, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(V4_UART, &cfg));
 
+    uart_write_bytes(V4_UART, "OB-DIAG proto start\r\n", 21);
     if (ob_selftest(emit_null, NULL) != 0) {
         panel_ui_show_notice("Self-test failed", "Protocol self-test failed", "Halted");
         for (;;) {
@@ -356,6 +364,24 @@ static void proto_task(void *arg) {
     g_agent.ctx = NULL;
     g_agent.ext = ext_dispatch;
     g_agent.recv_timeout_ms = 60000;
+    g_agent.rand = idf_rand;
+    /* The sealed core checks its own test vectors (SHA-256, HMAC, HKDF, X25519, a full handshake and a
+     * record round trip). If that fails, v5 is not offered and the panel says so; a master that requires
+     * v5 then refuses the panel instead of getting a broken channel. */
+    uart_write_bytes(V4_UART, "OB-DIAG v5 selftest\r\n", 21);
+    g_v5_selftest = sv5_selftest();
+    {
+        char d[40];
+        int n = snprintf(d, sizeof(d), "OB-DIAG v5 rc=%d\r\n", g_v5_selftest);
+        uart_write_bytes(V4_UART, d, n);
+    }
+    g_agent.offer_sealed = (g_v5_selftest == 0);
+    if (g_v5_selftest != 0) {
+        panel_ui_set_status_text("Encryption self-test failed: v5 not offered");
+    }
+#ifdef OB_REQUIRE_SEALED
+    g_agent.require_sealed = 1;
+#endif
 
     bool first_attempt = true;
     for (;;) {

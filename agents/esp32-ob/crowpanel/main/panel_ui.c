@@ -926,14 +926,16 @@ static const char *reset_reason_name(void) {
     }
 }
 
+extern int g_v5_selftest;
+
 static int handle_panel_info(char *result_json, size_t cap) {
     int n = snprintf(result_json, cap,
                      "{\"model\":\"CrowPanel Advance 4.3\",\"width\":%d,\"height\":%d,"
                      "\"touch\":true,\"max_tiles\":%d,\"max_devices\":%d,\"fw\":\"ob-crowpanel-0.2\","
                      "\"features\":[\"tiles\",\"status\",\"confirm\",\"devices\",\"audio\"],"
-                     "\"reset\":\"%s\",\"uptime_ms\":%lu}",
+                     "\"reset\":\"%s\",\"uptime_ms\":%lu,\"v5_selftest\":%d}",
                      PANEL_WIDTH, PANEL_HEIGHT, PANEL_MAX_TILES, PANEL_MAX_DEVICES, reset_reason_name(),
-                     (unsigned long)(esp_timer_get_time() / 1000ULL));
+                     (unsigned long)(esp_timer_get_time() / 1000ULL), g_v5_selftest);
     return (n > 0 && (size_t)n < cap) ? 1 : -1;
 }
 

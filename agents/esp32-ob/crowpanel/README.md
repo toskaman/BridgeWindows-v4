@@ -1,8 +1,8 @@
 # CrowPanel Advance 4.3 firmware (OpenBridge control panel)
 
 Firmware for the [Elecrow CrowPanel Advance 4.3-inch HMI](https://www.elecrow.com/crowpanel-advance-4-3-hmi-esp32-800x480-ai-display-ips-touch-artificial-intelligent-screen.html)
-(ESP32-S3, 800x480 touch screen). The panel runs the same v4 agent core as the other ESP32 builds
-(`../proto`) and adds a touch screen of up to 8 tiles. OpenBridge on the PC decides what each tile does;
+(ESP32-S3, 800x480 touch screen). The panel runs the same agent core as the other ESP32 builds
+(`../proto`), built with the v5 sealed channel, and adds a touch screen of up to 8 tiles. OpenBridge on the PC decides what each tile does;
 the panel only shows tiles and reports taps.
 
 The panel talks to the PC over its USB cable (CH340, UART0, 115200 8N1). `../serial_gateway.py` relays
@@ -21,6 +21,13 @@ idf.py build
 ```
 
 On Windows `cmd.exe`, use `set OB_PSK=...` instead of `export`.
+
+The panel offers the v5 sealed channel (X25519 + XChaCha20-Poly1305, `../../../sealed_v5.c`) and falls back
+to v4 only if the master does not take it. Build with `OB_REQUIRE_SEALED=1` in the environment to refuse
+a plain v4 master too. At boot the sealed core checks its own test vectors; if that fails, v5 is not
+offered, the status line says so, and `panel.info` reports `v5_selftest` (0 = passed). Before the
+handshake the panel writes `OB-DIAG ...` lines on the serial port (start, v5 self-test result); the
+gateway skips everything before the `OB-SER-SYNC` marker.
 
 ## Flash
 
@@ -90,6 +97,6 @@ looks like a fault on that board, not a design or firmware behaviour; it is repo
 
 ## Status
 
-The v5 sealed channel is not implemented on ESP32 yet: the panel link is v4 (mutual HMAC and per-frame
-MAC, no payload encryption). What has been checked on the real board is recorded in OpenBridge
-`docs/evidence/`; nothing else is claimed.
+The panel link is v5 sealed with an OpenBridge master that supports it (checked on the real board on
+6 Dec, including a master that requires it). What has been checked on the real board is recorded in
+OpenBridge `docs/evidence/`; nothing else is claimed.
