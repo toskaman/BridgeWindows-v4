@@ -533,6 +533,7 @@ int ob_serve(ob_agent_t *a, int max_requests) {
                 } else {
                     outb[n] = 0;
                     strncpy(cmd, outb, sizeof(cmd) - 1);
+                    cmd[sizeof(cmd) - 1] = 0; /* a decoded command of 511+ bytes left cmd unterminated */
                 }
             } else if (json_get_str(inner, "command", cmd, sizeof(cmd)) < 0 &&
                        json_get_str(inner, "cmd", cmd, sizeof(cmd)) < 0) {
