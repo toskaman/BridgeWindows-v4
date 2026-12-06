@@ -1,9 +1,23 @@
 idf_component_register(
-    SRCS "main.c" "panel_ui.c" "wm_probe.c" "audio.c" "../../proto/obproto.cpp" "../../proto/sha256.cpp"
+    SRCS "main.c" "panel_ui.c" "wifi_link.c" "wm_probe.c" "audio.c" "../../proto/obproto.cpp" "../../proto/sha256.cpp"
          "../../../../sealed_v5.c" "../../../../third_party/monocypher/monocypher.c"
     INCLUDE_DIRS "." "../../proto" "../../../.." "../../../../third_party/monocypher"
     REQUIRES esp_lcd esp_driver_uart esp_driver_i2c esp_driver_i2s esp_timer driver mbedtls
+             nvs_flash esp_wifi esp_netif esp_event lwip
 )
+
+if(DEFINED ENV{OB_WIFI_SSID} AND NOT "$ENV{OB_WIFI_SSID}" STREQUAL "")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE OB_WIFI_SSID="$ENV{OB_WIFI_SSID}")
+endif()
+if(DEFINED ENV{OB_WIFI_PASS} AND NOT "$ENV{OB_WIFI_PASS}" STREQUAL "")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE OB_WIFI_PASS="$ENV{OB_WIFI_PASS}")
+endif()
+if(DEFINED ENV{OB_MASTER_HOST} AND NOT "$ENV{OB_MASTER_HOST}" STREQUAL "")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE OB_MASTER_HOST="$ENV{OB_MASTER_HOST}")
+endif()
+if(DEFINED ENV{OB_MASTER_PORT} AND NOT "$ENV{OB_MASTER_PORT}" STREQUAL "")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE OB_MASTER_PORT=$ENV{OB_MASTER_PORT})
+endif()
 
 if(DEFINED ENV{OB_PSK} AND NOT "$ENV{OB_PSK}" STREQUAL "")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE OB_PSK="$ENV{OB_PSK}")

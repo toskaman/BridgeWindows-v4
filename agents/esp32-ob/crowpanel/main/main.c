@@ -29,6 +29,7 @@
 
 #include "obproto.h"
 #include "panel_ui.h"
+#include "wifi_link.h"
 
 #ifndef OB_AGENT_ID
 #define OB_AGENT_ID "CROWPANEL-43"
@@ -76,16 +77,46 @@ static esp_lcd_touch_handle_t s_touch_handle = NULL;
 
 /* ---------- OpenBridge UART0 transport callbacks ---------- */
 
+static volatile bool s_usb_probing = false;
+
 static int idf_read(void *ctx, unsigned char *buf, int len, int timeout_ms) {
     (void)ctx;
-    TickType_t ticks = (timeout_ms <= 0) ? 0 : pdMS_TO_TICKS((uint32_t)timeout_ms);
+    int eff_ms = timeout_ms;
+    bool probe_cap = (s_usb_probing && wifi_link_is_configured() && eff_ms > 900);
+    if (probe_cap) {
+        eff_ms = 900;
+    }
+    TickType_t ticks = (eff_ms <= 0) ? 0 : pdMS_TO_TICKS((uint32_t)eff_ms);
     int n = uart_read_bytes(V4_UART, buf, (uint32_t)len, ticks);
+    if (n > 0) {
+        s_usb_probing = false;
+        return n;
+    }
+    if (probe_cap && n == 0) {
+        return -1;
+    }
     return (n < 0) ? -1 : n;
 }
 
 static int idf_write(void *ctx, const unsigned char *buf, int len) {
     (void)ctx;
     return uart_write_bytes(V4_UART, (const char *)buf, (size_t)len);
+}
+
+static int dual_read(void *ctx, unsigned char *buf, int len, int timeout_ms) {
+    ob_transport_t *tr = (ob_transport_t *)ctx;
+    if (tr && *tr == OB_TRANSPORT_WIFI) {
+        return wifi_link_read(NULL, buf, len, timeout_ms);
+    }
+    return idf_read(NULL, buf, len, timeout_ms);
+}
+
+static int dual_write(void *ctx, const unsigned char *buf, int len) {
+    ob_transport_t *tr = (ob_transport_t *)ctx;
+    if (tr && *tr == OB_TRANSPORT_WIFI) {
+        return wifi_link_write(NULL, buf, len);
+    }
+    return idf_write(NULL, buf, len);
 }
 
 static unsigned long idf_millis(void *ctx) {
@@ -352,16 +383,21 @@ static void proto_task(void *arg) {
         }
     }
 
-    /* Sent before every handshake attempt (not only at boot): a serial gateway that opens the port after the
-     * board has booted drops everything before this marker, so a one-time marker would never be seen. */
+    /* Sent before every USB handshake attempt (not only at boot): a serial gateway that opens the port after
+     * the board has booted drops everything before this marker, so a one-time marker would never be seen. */
     static const char sync_mark[] = "OB-SER-SYNC\r\n";
+    static ob_transport_t s_active_transport = OB_TRANSPORT_NONE;
+
+    if (!wifi_link_init()) {
+        panel_ui_set_status_text("Wi-Fi init failed; USB only");
+    }
 
     memset(&g_agent, 0, sizeof(g_agent));
-    g_agent.read = idf_read;
-    g_agent.write = idf_write;
+    g_agent.read = dual_read;
+    g_agent.write = dual_write;
     g_agent.millis = idf_millis;
     g_agent.nonce = idf_nonce;
-    g_agent.ctx = NULL;
+    g_agent.ctx = (void *)&s_active_transport;
     g_agent.ext = ext_dispatch;
     g_agent.recv_timeout_ms = 60000;
     g_agent.rand = idf_rand;
@@ -384,35 +420,67 @@ static void proto_task(void *arg) {
 #endif
 
     bool first_attempt = true;
+    bool ever_connected = false;
     for (;;) {
+        wifi_link_tick();
         if (first_attempt) {
             panel_ui_set_link_state(PANEL_LINK_WAITING);
             first_attempt = false;
         }
 
+        /* 1. Try USB Serial UART0 (short 900ms probe when Wi-Fi is configured) */
+        s_active_transport = OB_TRANSPORT_USB;
+        s_usb_probing = true;
         uart_flush_input(V4_UART);
         uart_write_bytes(V4_UART, sync_mark, sizeof(sync_mark) - 1);
-        if (ob_handshake(&g_agent, OB_AGENT_ID, k_ob_psk) != 0) {
+        if (ob_handshake(&g_agent, OB_AGENT_ID, k_ob_psk) == 0) {
+            s_usb_probing = false;
+            ever_connected = true;
+            panel_ui_set_link_state(PANEL_LINK_CONNECTED);
+            for (;;) {
+                wifi_link_tick();
+                if (ob_serve(&g_agent, 1) < 0) {
+                    break;
+                }
+                int pt_baud = wm_passthrough_pending();
+                if (pt_baud != 0) {
+                    panel_ui_set_status_text("Wireless module passthrough - reset the panel to leave");
+                    wm_passthrough_run(pt_baud);
+                }
+            }
+            s_active_transport = OB_TRANSPORT_NONE;
             panel_ui_set_link_state(PANEL_LINK_LOST);
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            vTaskDelay(pdMS_TO_TICKS(1000));
             uart_flush_input(V4_UART);
             continue;
         }
+        s_usb_probing = false;
 
-        panel_ui_set_link_state(PANEL_LINK_CONNECTED);
-        for (;;) {
-            if (ob_serve(&g_agent, 1) < 0) {
-                break;
-            }
-            int pt_baud = wm_passthrough_pending();
-            if (pt_baud != 0) {
-                panel_ui_set_status_text("Wireless module passthrough - reset the panel to leave");
-                wm_passthrough_run(pt_baud);
+        /* 2. Fall back to Wi-Fi STA TCP directly to master (no OB-SER-SYNC prefix) */
+        wifi_link_tick();
+        if (wifi_link_is_ready()) {
+            if (wifi_link_connect_tcp(2500) == 0) {
+                s_active_transport = OB_TRANSPORT_WIFI;
+                if (ob_handshake(&g_agent, OB_AGENT_ID, k_ob_psk) == 0) {
+                    ever_connected = true;
+                    panel_ui_set_link_state(PANEL_LINK_CONNECTED);
+                    for (;;) {
+                        wifi_link_tick();
+                        if (ob_serve(&g_agent, 1) < 0) {
+                            break;
+                        }
+                    }
+                }
+                wifi_link_disconnect_tcp();
             }
         }
 
-        panel_ui_set_link_state(PANEL_LINK_LOST);
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        s_active_transport = OB_TRANSPORT_NONE;
+        panel_ui_set_link_state(ever_connected ? PANEL_LINK_LOST : PANEL_LINK_WAITING);
+        for (int w = 0; w < 6; w++) {
+            wifi_link_tick();
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
         uart_flush_input(V4_UART);
     }
 }
@@ -452,12 +520,18 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_timer_create(&tick_args, &tick_timer));
     ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer, LVGL_TICK_PERIOD_MS * 1000));
 
-    xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL, LVGL_TASK_PRIO, NULL, 1);
+    if (xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL, LVGL_TASK_PRIO, NULL, 1) != pdPASS) {
+        panel_ui_show_notice("Init error", "Failed to start UI task", "Insufficient internal RAM");
+        return;
+    }
 
     if (k_ob_psk == NULL || k_ob_psk[0] == '\0') {
         panel_ui_show_notice("PSK not set", "PSK not set", "Refusing to start: define -DOB_PSK at build time");
         return;
     }
 
-    xTaskCreatePinnedToCore(proto_task, "ob_proto", PROTO_TASK_STACK, NULL, PROTO_TASK_PRIO, NULL, 0);
+    if (xTaskCreatePinnedToCore(proto_task, "ob_proto", PROTO_TASK_STACK, NULL, PROTO_TASK_PRIO, NULL, 0) != pdPASS) {
+        panel_ui_show_notice("Init error", "Failed to start proto task", "Insufficient internal RAM");
+        return;
+    }
 }

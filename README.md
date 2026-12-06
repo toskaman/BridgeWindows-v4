@@ -95,6 +95,8 @@ python bridge_mcp.py --host 0.0.0.0 --port 9876 --max-agents 8
 - `python -u test_bridge.py` → **23/23 (100%)** with 2 real `agent.exe`: RPC, telemetry, logs, exec cmd/powershell, file R/W/patch/delete, SHA-256 chunk transfers up+down, recursive sync, process list/priority, screenshot, **2-PC routing (Test 17)**, **hot self-update + reconnect (Test 18)**.
 - OpenBridge `WindowsBridge` speaks v4 too (single-agent + read-only allowlist): `tests/runtime/test_windows_bridge.py` 7/7, full OpenBridge suite 376/376, real agent.exe interop verified.
 
+- Fuzzing (6 Dec 2026): `fuzz/fuzz_sealed_v5.c` (v5 handshake messages and records) and `fuzz/fuzz_obproto.cpp` (ESP32 / CrowPanel agent core: pre-auth handshake bytes, then authenticated v4 and v5 requests) run under libFuzzer + AddressSanitizer + UBSan, 10 min per pull request and 60 min weekly (`.github/workflows/fuzz.yml`, which also runs the C known-answer tests). Local runs found no crash; review found one unterminated string (a decoded `exec.run` command of 511+ bytes), fixed in `obproto.cpp`.
+
 Note: the e2e spawns agents with pipes to DEVNULL — the agent `printf`-logs every RPC and an undrained pipe wedges it mid-suite (harness flaw, fixed in test).
 
 ## Known limits (honest)

@@ -1,4 +1,5 @@
 #include "panel_ui.h"
+#include "wifi_link.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -377,6 +378,63 @@ static const char *j_get_params_obj(const char *req_json) {
     return v;
 }
 
+static bool j_parse_int(const char *p, int *out) {
+    if (!p || !out) {
+        return false;
+    }
+    p = j_skip_ws(p);
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        p++;
+    }
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    long long acc = 0;
+    while (*p >= '0' && *p <= '9') {
+        acc = acc * 10 + (*p - '0');
+        if (acc > 2147483647LL) {
+            return false;
+        }
+        p++;
+    }
+    if (*p == '.' || *p == 'e' || *p == 'E') {
+        return false;
+    }
+    p = j_skip_ws(p);
+    if (*p != '\0' && *p != ',' && *p != '}' && *p != ']') {
+        return false;
+    }
+    *out = (int)(neg ? -acc : acc);
+    return true;
+}
+
+static size_t j_escape_str(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) {
+        return 0;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t out = 0;
+    for (const char *p = src; *p && out + 2 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            if (out + 2 >= cap) break;
+            dst[out++] = '\\';
+            dst[out++] = (char)c;
+        } else if (c < 0x20) {
+            dst[out++] = ' ';
+        } else {
+            dst[out++] = (char)c;
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
+
 static bool is_valid_tile_id(const char *id, size_t len) {
     if (len < 1 || len > PANEL_ID_MAX) {
         return false;
@@ -743,6 +801,9 @@ bool panel_ui_init(void) {
 
     s_link_lbl = lv_label_create(top_bar);
     lv_label_set_text(s_link_lbl, "waiting for bridge");
+    lv_label_set_long_mode(s_link_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_link_lbl, 290);
+    lv_obj_set_style_text_align(s_link_lbl, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
     lv_obj_set_style_text_font(s_link_lbl, &lv_font_montserrat_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_link_lbl, lv_color_hex(COL_LINK_WAIT), LV_PART_MAIN);
     lv_obj_align(s_link_lbl, LV_ALIGN_RIGHT_MID, -20, 0);
@@ -834,19 +895,29 @@ void panel_ui_set_link_state(panel_link_state_t state) {
     if (!panel_ui_lock(-1)) {
         return;
     }
+    ob_wifi_status_t wst;
+    wifi_link_get_status(&wst);
+    bool via_wifi = wifi_link_tcp_connected();
+
+    char link_buf[48];
     const char *text = "waiting for bridge";
     uint32_t col = COL_LINK_WAIT;
     switch (state) {
         case PANEL_LINK_WAITING:
-            text = "waiting for bridge";
+            if (wst.has_ip) {
+                snprintf(link_buf, sizeof(link_buf), "Wi-Fi %s", wst.ip);
+                text = link_buf;
+            } else {
+                text = "waiting for bridge";
+            }
             col = COL_LINK_WAIT;
             break;
         case PANEL_LINK_CONNECTED:
-            text = "connected";
+            text = via_wifi ? "Wi-Fi connected" : "USB connected";
             col = COL_LINK_OK;
             break;
         case PANEL_LINK_LOST:
-            text = "Link lost";
+            text = via_wifi ? "Wi-Fi lost" : "Link lost";
             col = COL_LINK_ERR;
             break;
         case PANEL_LINK_PSK_MISSING:
@@ -929,12 +1000,25 @@ static const char *reset_reason_name(void) {
 extern int g_v5_selftest;
 
 static int handle_panel_info(char *result_json, size_t cap) {
+    ob_wifi_status_t wst;
+    wifi_link_get_status(&wst);
+    const char *transport = wifi_link_tcp_connected() ? "wifi" : "usb";
+    char esc_ssid[OB_WIFI_SSID_MAX * 2 + 1];
+    char esc_host[OB_WIFI_HOST_MAX * 2 + 1];
+    j_escape_str(esc_ssid, sizeof(esc_ssid), wst.ssid);
+    j_escape_str(esc_host, sizeof(esc_host), wst.host);
+
     int n = snprintf(result_json, cap,
                      "{\"model\":\"CrowPanel Advance 4.3\",\"width\":%d,\"height\":%d,"
                      "\"touch\":true,\"max_tiles\":%d,\"max_devices\":%d,\"fw\":\"ob-crowpanel-0.2\","
-                     "\"features\":[\"tiles\",\"status\",\"confirm\",\"devices\",\"audio\"],"
+                     "\"features\":[\"tiles\",\"status\",\"confirm\",\"devices\",\"audio\",\"wifi\"],"
+                     "\"transport\":\"%s\",\"wifi_configured\":%s,\"wifi_ready\":%s,"
+                     "\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\",\"wifi_host\":\"%s\",\"wifi_port\":%u,"
                      "\"reset\":\"%s\",\"uptime_ms\":%lu,\"v5_selftest\":%d}",
-                     PANEL_WIDTH, PANEL_HEIGHT, PANEL_MAX_TILES, PANEL_MAX_DEVICES, reset_reason_name(),
+                     PANEL_WIDTH, PANEL_HEIGHT, PANEL_MAX_TILES, PANEL_MAX_DEVICES, transport,
+                     wst.configured ? "true" : "false", wst.has_ip ? "true" : "false",
+                     esc_ssid, wst.ip, esc_host, (unsigned)wst.port,
+                     reset_reason_name(),
                      (unsigned long)(esp_timer_get_time() / 1000ULL), g_v5_selftest);
     return (n > 0 && (size_t)n < cap) ? 1 : -1;
 }
@@ -1397,6 +1481,74 @@ static int handle_panel_set_view(const char *req_json, char *result_json, size_t
     return (n > 0 && (size_t)n < cap) ? 1 : -1;
 }
 
+static int handle_panel_set_wifi(const char *req_json, char *result_json, size_t cap) {
+    const char *params = j_get_params_obj(req_json);
+    if (!params) {
+        return -1;
+    }
+    char ssid[OB_WIFI_SSID_MAX + 1];
+    char pass[OB_WIFI_PASS_MAX + 1];
+    char host[OB_WIFI_HOST_MAX + 1];
+    size_t ssid_len = 0;
+
+    const char *v = j_obj_find(params, "ssid");
+    if (!v || !j_parse_string(v, ssid, OB_WIFI_SSID_MAX, &ssid_len) || ssid_len == 0) {
+        return -1;
+    }
+
+    bool update_pass = false;
+    pass[0] = '\0';
+    v = j_obj_find(params, "password");
+    if (v) {
+        if (!j_parse_string(v, pass, OB_WIFI_PASS_MAX, NULL)) {
+            return -1;
+        }
+        update_pass = true;
+    }
+
+    bool has_host = false;
+    host[0] = '\0';
+    v = j_obj_find(params, "host");
+    if (v) {
+        size_t hlen = 0;
+        if (!j_parse_string(v, host, OB_WIFI_HOST_MAX, &hlen) || hlen == 0) {
+            return -1;
+        }
+        has_host = true;
+    }
+
+    bool update_port = false;
+    int port_val = 9876;
+    v = j_obj_find(params, "port");
+    if (v) {
+        if (!j_parse_int(v, &port_val) || port_val < 1 || port_val > 65535) {
+            return -1;
+        }
+        update_port = true;
+    }
+
+    if (wifi_link_set_config(ssid, pass, update_pass,
+                             has_host ? host : NULL, (uint16_t)port_val, update_port) != 0) {
+        return -1;
+    }
+
+    ob_wifi_status_t wst;
+    wifi_link_get_status(&wst);
+    char esc_ssid[OB_WIFI_SSID_MAX * 2 + 1];
+    char esc_host[OB_WIFI_HOST_MAX * 2 + 1];
+    j_escape_str(esc_ssid, sizeof(esc_ssid), wst.ssid);
+    j_escape_str(esc_host, sizeof(esc_host), wst.host);
+
+    int n = snprintf(result_json, cap,
+                     "{\"ok\":true,\"ssid\":\"%s\",\"host\":\"%s\",\"port\":%u,"
+                     "\"configured\":%s,\"wifi_ready\":%s,\"ip\":\"%s\"}",
+                     esc_ssid, esc_host, (unsigned)wst.port,
+                     wst.configured ? "true" : "false",
+                     wst.has_ip ? "true" : "false",
+                     wst.ip);
+    return (n > 0 && (size_t)n < cap) ? 1 : -1;
+}
+
 int panel_ui_handle_rpc(void *ctx, const char *method, const char *req_json,
                         char *result_json, size_t cap) {
     (void)ctx;
@@ -1429,6 +1581,9 @@ int panel_ui_handle_rpc(void *ctx, const char *method, const char *req_json,
     }
     if (strcmp(method, "panel.set_view") == 0) {
         return handle_panel_set_view(req_json, result_json, cap);
+    }
+    if (strcmp(method, "panel.set_wifi") == 0) {
+        return handle_panel_set_wifi(req_json, result_json, cap);
     }
     return 0;
 }

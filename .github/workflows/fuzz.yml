@@ -1,0 +1,52 @@
+name: Fuzz and protocol tests
+# Parsers that read bytes from the LAN or from a master: the v5 sealed channel (sealed_v5.c) and the
+# ESP32 / CrowPanel agent core (agents/esp32-ob/proto). libFuzzer + AddressSanitizer + UBSan.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1'   # weekly longer run
+permissions:
+  contents: read
+jobs:
+  sealed-v5-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Known-answer tests (C)
+        run: |
+          gcc -O1 -Wall -Wextra -fsanitize=address,undefined -I. -Ithird_party/monocypher -Itests \
+            tests/test_sealed_v5.c sealed_v5.c third_party/monocypher/monocypher.c -o test_sealed_v5
+          ./test_sealed_v5
+  fuzz:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [sealed_v5, obproto]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          if [ "${{ matrix.target }}" = sealed_v5 ]; then
+            clang -g -O1 -fsanitize=fuzzer,address,undefined -I. -Ithird_party/monocypher \
+              fuzz/fuzz_sealed_v5.c sealed_v5.c third_party/monocypher/monocypher.c -o fuzz_target
+          else
+            clang++ -g -O1 -fsanitize=fuzzer,address,undefined -DOB_SEALED_V5 -I. -Ithird_party/monocypher \
+              -Iagents/esp32-ob/proto fuzz/fuzz_obproto.cpp agents/esp32-ob/proto/obproto.cpp \
+              agents/esp32-ob/proto/sha256.cpp -x c sealed_v5.c third_party/monocypher/monocypher.c -o fuzz_target
+          fi
+      - name: Fuzz (10 min per pull request, 60 min weekly)
+        run: |
+          secs=600; [ "${{ github.event_name }}" = schedule ] && secs=3600
+          mkdir -p work && cp fuzz/corpus/${{ matrix.target }}/* work/
+          ./fuzz_target -max_total_time=$secs -max_len=20000 -timeout=10 -print_final_stats=1 work
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-${{ matrix.target }}
+          path: |
+            crash-*
+            leak-*
+            timeout-*
