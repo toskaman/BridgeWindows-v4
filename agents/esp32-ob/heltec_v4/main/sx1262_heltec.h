@@ -12,8 +12,12 @@ extern "C" {
 #define HELTEC_LORA_MAX_FREQ_HZ  870000000UL
 #define HELTEC_LORA_MIN_PWR_DBM  (-9)
 #define HELTEC_LORA_MAX_PWR_DBM  18
-#define HELTEC_LORA_MAX_PAYLOAD  200
-#define HELTEC_LORA_RX_RING_CAP  16
+#define HELTEC_LORA_MAX_PAYLOAD         200
+#define HELTEC_LORA_RX_RING_CAP         16
+#define HELTEC_DEFAULT_PREAMBLE_LEN     8U
+#define HELTEC_MESHTASTIC_PREAMBLE_LEN  16U
+#define HELTEC_LORA_MIN_PREAMBLE_LEN    8U
+#define HELTEC_LORA_MAX_PREAMBLE_LEN    64U
 
 #define HELTEC_SYNC_WORD_PRIVATE     0x1424U
 #define HELTEC_SYNC_WORD_PUBLIC      0x3444U
@@ -32,6 +36,7 @@ typedef struct {
     uint8_t  cr;
     int8_t   sx_power_dbm;
     uint8_t  sync_mode;
+    uint16_t preamble_len;
 } heltec_lora_cfg_t;
 
 typedef struct {

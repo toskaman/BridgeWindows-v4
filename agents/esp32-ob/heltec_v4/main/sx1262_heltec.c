@@ -88,6 +88,7 @@ static heltec_lora_cfg_t s_cfg = {
     .cr = 5,
     .sx_power_dbm = 10,
     .sync_mode = HELTEC_SYNC_PRIVATE,
+    .preamble_len = HELTEC_DEFAULT_PREAMBLE_LEN,
 };
 
 static uint32_t s_tx_count = 0;
@@ -243,6 +244,14 @@ static uint16_t sync_mode_to_word(uint8_t sync_mode) {
     }
 }
 
+static uint16_t sanitize_preamble_len(uint16_t preamble_len) {
+    if (preamble_len < HELTEC_LORA_MIN_PREAMBLE_LEN ||
+        preamble_len > HELTEC_LORA_MAX_PREAMBLE_LEN) {
+        return HELTEC_DEFAULT_PREAMBLE_LEN;
+    }
+    return preamble_len;
+}
+
 static bool apply_radio_config_locked(const heltec_lora_cfg_t *cfg) {
     if (!s_sx_ok) {
         return false;
@@ -286,7 +295,15 @@ static bool apply_radio_config_locked(const heltec_lora_cfg_t *cfg) {
     uint8_t mod[4] = {cfg->sf, bw_to_sx(cfg->bw_khz), (uint8_t)(cfg->cr - 4), ldro};
     if (!sx_cmd_write(SX_CMD_SET_MODULATION_PARAMS, mod, 4)) return false;
 
-    uint8_t pkt[6] = {0x00, 0x08, 0x00, 0xFF, 0x01, 0x00}; /* 8-sym preamble, explicit, max 255, CRC on */
+    uint16_t pre = sanitize_preamble_len(cfg->preamble_len);
+    uint8_t pkt[6] = {
+        (uint8_t)(pre >> 8),
+        (uint8_t)(pre & 0xFFU),
+        0x00,
+        (uint8_t)HELTEC_LORA_MAX_PAYLOAD,
+        0x01,
+        0x00,
+    }; /* configurable preamble, explicit header, max payload, CRC on, IQ standard */
     if (!sx_cmd_write(SX_CMD_SET_PACKET_PARAMS, pkt, 6)) return false;
 
     uint16_t sw = sync_mode_to_word(cfg->sync_mode);
@@ -425,6 +442,7 @@ bool sx1262_heltec_init(void) {
     };
     (void)sx_cmd_write(SX_CMD_SET_DIO_IRQ_PARAMS, irq, 8);
 
+    s_cfg.preamble_len = sanitize_preamble_len(s_cfg.preamble_len);
     s_sx_ok = true;
     if (!apply_radio_config_locked(&s_cfg)) {
         s_sx_ok = false;
@@ -522,14 +540,16 @@ int sx1262_heltec_configure(const heltec_lora_cfg_t *cfg) {
     if (!valid_cfg(cfg) || !s_mux) {
         return -1;
     }
+    heltec_lora_cfg_t eff = *cfg;
+    eff.preamble_len = sanitize_preamble_len(eff.preamble_len);
     xSemaphoreTake(s_mux, portMAX_DELAY);
     if (!s_sx_ok) {
         xSemaphoreGive(s_mux);
         return -2;
     }
-    bool ok = apply_radio_config_locked(cfg);
+    bool ok = apply_radio_config_locked(&eff);
     if (ok) {
-        s_cfg = *cfg;
+        s_cfg = eff;
     } else {
         (void)apply_radio_config_locked(&s_cfg);
     }
@@ -548,11 +568,19 @@ int sx1262_heltec_send(const uint8_t *data, size_t len, uint32_t *out_tx_ms) {
     }
 
     int64_t t0 = esp_timer_get_time();
+    uint16_t pre = sanitize_preamble_len(s_cfg.preamble_len);
     uint8_t stby = 0x00;
     bool ok = sx_cmd_write(SX_CMD_SET_STANDBY, &stby, 1);
 
     if (ok) {
-        uint8_t pkt[6] = {0x00, 0x08, 0x00, (uint8_t)len, 0x01, 0x00};
+        uint8_t pkt[6] = {
+            (uint8_t)(pre >> 8),
+            (uint8_t)(pre & 0xFFU),
+            0x00,
+            (uint8_t)len,
+            0x01,
+            0x00,
+        };
         ok = sx_cmd_write(SX_CMD_SET_PACKET_PARAMS, pkt, 6);
     }
     if (ok) {
@@ -596,7 +624,14 @@ int sx1262_heltec_send(const uint8_t *data, size_t len, uint32_t *out_tx_ms) {
     uint8_t clr2[2] = {0xFF, 0xFF};
     (void)sx_cmd_write(SX_CMD_CLEAR_IRQ_STATUS, clr2, 2);
 
-    uint8_t pkt_rx[6] = {0x00, 0x08, 0x00, 0xFF, 0x01, 0x00};
+    uint8_t pkt_rx[6] = {
+        (uint8_t)(pre >> 8),
+        (uint8_t)(pre & 0xFFU),
+        0x00,
+        (uint8_t)HELTEC_LORA_MAX_PAYLOAD,
+        0x01,
+        0x00,
+    };
     (void)sx_cmd_write(SX_CMD_SET_PACKET_PARAMS, pkt_rx, 6);
     uint8_t rx_cont[3] = {0xFF, 0xFF, 0xFF};
     (void)sx_cmd_write(SX_CMD_SET_RX, rx_cont, 3);

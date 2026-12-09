@@ -495,7 +495,7 @@ static int rpc_lora_status(char *res, size_t cap) {
     int n = snprintf(res, cap,
                      "{\"ok\":true,\"sx1262_ok\":%s,\"fem_chip\":\"%s\","
                      "\"freq_hz\":%lu,\"sf\":%u,\"bw_khz\":%u,\"cr\":%u,\"sx_power_dbm\":%d,"
-                     "\"sync_mode\":\"%s\",\"sync_word_hex\":\"%s\","
+                     "\"sync_mode\":\"%s\",\"sync_word_hex\":\"%s\",\"preamble_len\":%u,"
                      "\"tx_count\":%lu,\"rx_count\":%lu,\"crc_err_count\":%lu,"
                      "\"last_rssi_dbm\":%d,\"last_snr_x4\":%d,\"rx_pending\":%u,"
                      "\"device_errors\":%u,\"chip_status\":%u}",
@@ -503,6 +503,7 @@ static int rpc_lora_status(char *res, size_t cap) {
                      (unsigned long)st.cfg.freq_hz, (unsigned)st.cfg.sf,
                      (unsigned)st.cfg.bw_khz, (unsigned)st.cfg.cr, (int)st.cfg.sx_power_dbm,
                      sync_mode_name(st.cfg.sync_mode), sync_word_hex_str(st.cfg.sync_mode),
+                     (unsigned)st.cfg.preamble_len,
                      (unsigned long)st.tx_count, (unsigned long)st.rx_count,
                      (unsigned long)st.crc_err_count, (int)st.last_rssi_dbm,
                      (int)st.last_snr_x4, (unsigned)st.rx_pending,
@@ -527,12 +528,14 @@ static int rpc_lora_config(const char *req, char *res, size_t cap) {
             cfg.bw_khz = 250;
             cfg.cr = 5;
             cfg.sync_mode = HELTEC_SYNC_MESHTASTIC;
+            cfg.preamble_len = HELTEC_MESHTASTIC_PREAMBLE_LEN;
         } else if (strcmp(preset, "eu868_default") == 0) {
             cfg.freq_hz = 868000000UL;
             cfg.sf = 7;
             cfg.bw_khz = 125;
             cfg.cr = 5;
             cfg.sync_mode = HELTEC_SYNC_PRIVATE;
+            cfg.preamble_len = HELTEC_DEFAULT_PREAMBLE_LEN;
         } else {
             return -1;
         }
@@ -562,6 +565,15 @@ static int rpc_lora_config(const char *req, char *res, size_t cap) {
         } else {
             return -1;
         }
+    }
+    v = j_obj_find(params, "preamble_len");
+    if (v) {
+        if (!j_parse_int64(v, &val) ||
+            val < (int64_t)HELTEC_LORA_MIN_PREAMBLE_LEN ||
+            val > (int64_t)HELTEC_LORA_MAX_PREAMBLE_LEN) {
+            return -1;
+        }
+        cfg.preamble_len = (uint16_t)val;
     }
 
     int rc = sx1262_heltec_configure(&cfg);

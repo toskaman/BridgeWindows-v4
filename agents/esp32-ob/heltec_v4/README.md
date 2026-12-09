@@ -6,7 +6,7 @@ Native ESP-IDF 5.5+ firmware for **Heltec WiFi LoRa 32 V4R8** (`ESP32-S3R8`, 16 
 - **Native USB-Serial-JTAG** (`GPIO19/20`, no CP2102): emits `OB-SER-SYNC\r\n` and speaks framed OpenBridge RPCs via `../serial_gateway.py`.
 - **Wi-Fi STA TCP**: NVS-provisioned via `heltec.set_wifi` and connects directly to OpenBridge `:9876`.
 - **v5 Sealed Channel**: X25519 + HKDF-SHA256 + XChaCha20-Poly1305 (`OB_SEALED_V5=1`).
-- **LoRa Presets & Sync Words**: `lora.config` supports `eu868_default` (`868 MHz`, `SF7`, `BW125`, `private` `0x1424`), `meshtastic_eu868_longfast` (`869.525 MHz`, `SF11`, `BW250`, `meshtastic` `0x24B4`), and `public` (`0x3444`).
+- **LoRa Presets & Sync Words**: `lora.config` supports `eu868_default` (`868 MHz`, `SF7`, `BW125`, `preamble_len=8`, `private` `0x1424`), `meshtastic_eu868_longfast` (`869.525 MHz`, `SF11`, `BW250`, `preamble_len=16`, `meshtastic` `0x24B4`), and `public` (`0x3444`).
 
 ## Hardware Pinout (V4R8)
 - SX1262 SPI: `NSS=8`, `SCK=9`, `MOSI=10`, `MISO=11`, `RST=12`, `BUSY=13`, `DIO1=14`
