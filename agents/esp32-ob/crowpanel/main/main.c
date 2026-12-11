@@ -361,9 +361,9 @@ static void lvgl_task(void *arg) {
     }
 }
 
-static void proto_task(void *arg) {
-    (void)arg;
-
+/* With CONFIG_ESP_CONSOLE_NONE, ESP-IDF does not route UART0 to its pins: the ROM log works,
+ * then every application write is dropped. Route TX=GPIO43 / RX=GPIO44 and report setup errors. */
+static esp_err_t board_uart_init(void) {
     const uart_config_t cfg = {
         .baud_rate = V4_BAUD,
         .data_bits = UART_DATA_8_BITS,
@@ -372,8 +372,32 @@ static void proto_task(void *arg) {
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(V4_UART, 4096, 2048, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(V4_UART, &cfg));
+    esp_err_t err = uart_driver_install(V4_UART, 4096, 2048, 0, NULL, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = uart_param_config(V4_UART, &cfg);
+    if (err != ESP_OK) {
+        (void)uart_driver_delete(V4_UART);
+        return err;
+    }
+    err = uart_set_pin(V4_UART, 43, 44, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (err != ESP_OK) {
+        (void)uart_driver_delete(V4_UART);
+        return err;
+    }
+    return ESP_OK;
+}
+
+static void proto_task(void *arg) {
+    (void)arg;
+
+    if (board_uart_init() != ESP_OK) {
+        panel_ui_show_notice("Init error", "UART init failed", "USB serial unavailable");
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
 
     uart_write_bytes(V4_UART, "OB-DIAG proto start\r\n", 21);
     if (ob_selftest(emit_null, NULL) != 0) {
