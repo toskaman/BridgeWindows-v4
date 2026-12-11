@@ -2,7 +2,7 @@
  *
  * Uses the shared v4 OpenBridge protocol core (../../proto) over UART0
  * (115200 8N1, OB-SER-SYNC marker followed by raw v4 frames) and drives the
- * 800x480 RGB565 panel + GT911 touch via ESP-IDF 5.4 drivers and LVGL 9.1.
+ * 800x480 RGB565 panel + GT911 touch via ESP-IDF 5.5.6 drivers and LVGL 9.1.
  */
 #include <stdbool.h>
 #include <stddef.h>
