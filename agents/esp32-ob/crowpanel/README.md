@@ -6,11 +6,12 @@ Firmware for the [Elecrow CrowPanel Advance 4.3-inch HMI](https://www.elecrow.co
 the panel only shows tiles and reports taps.
 
 The panel talks to the PC over its USB cable (CH340, UART0, 115200 8N1). `../serial_gateway.py` relays
-the bytes to the OpenBridge master over TCP. Wi-Fi is not used.
+the bytes to the OpenBridge master over TCP. A Wi-Fi STA transport is also available; the OpenBridge
+tutorial describes how to provision it.
 
 ## Build
 
-ESP-IDF 5.4.1. The pre-shared key and the agent id come from environment variables, so no secret is
+ESP-IDF 5.5.6. The pre-shared key and the agent id come from environment variables, so no secret is
 stored in the repository. Without `OB_PSK` the firmware boots, shows "PSK not set" and does not connect.
 
 ```bash
@@ -21,6 +22,11 @@ idf.py build
 ```
 
 On Windows `cmd.exe`, use `set OB_PSK=...` instead of `export`.
+
+With `CONFIG_ESP_CONSOLE_NONE=y` (the default in `sdkconfig.defaults`), ESP-IDF does not route UART0 to
+its pins. `board_uart_init()` calls `uart_set_pin(UART_NUM_0, 43, 44, UART_PIN_NO_CHANGE,
+UART_PIN_NO_CHANGE)` to put TX on GPIO43 and RX on GPIO44 (the CH340 USB-serial bridge). Keep that call:
+without it, the ROM log still appears but the application stays silent and never connects.
 
 The panel offers the v5 sealed channel (X25519 + XChaCha20-Poly1305, `../../../sealed_v5.c`) and falls back
 to v4 only if the master does not take it. Build with `OB_REQUIRE_SEALED=1` in the environment to refuse
