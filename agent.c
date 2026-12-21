@@ -16,6 +16,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h> /* struct tcp_keepalive / SIO_KEEPALIVE_VALS */
 #include <windows.h>
 #ifdef AGENT_LEGACY_XP
 #include <wincrypt.h> /* CryptoAPI: same SHA-256/HMAC digests as CNG */
@@ -314,6 +315,7 @@ static char g_agent_id[64] = "";    /* required: --agent-id or sanitized COMPUTE
 static unsigned char g_sesskey[32]; /* per-connection session key, derived at handshake */
 static bool g_have_sess = false;
 static volatile LONG g_running = 1;
+static volatile LONG g_manual_reconnect = 0;
 /* GUI-visible connection state (BW_STATE_* in gui.h; network thread writes, GUI reads) */
 static volatile LONG g_conn_state = BW_STATE_IDLE;
 static uint64_t g_session_start_tick = 0;
@@ -332,6 +334,7 @@ static uint64_t g_rpc_calls_total = 0;
 static CRITICAL_SECTION g_log_lock;
 static CRITICAL_SECTION g_telemetry_lock;
 static CRITICAL_SECTION g_send_lock;
+static CRITICAL_SECTION g_spawn_lock; /* serializes CreatePipe->CreateProcess handle inheritance (handle_exec_run) */
 static CRITICAL_SECTION g_console_lock;
 static void bw_note_error(const char *msg) {
     EnterCriticalSection(&g_log_lock);
@@ -2465,7 +2468,7 @@ static void handle_exec_run(const char *req, int64_t id, DynBuf *resp) {
         db_append_str(&full_cmd, raw_cmd);
     }
 
-    InterlockedExchange(&g_cmd_executing, 1);
+    InterlockedIncrement(&g_cmd_executing);
     uint64_t start_tick = GetTickCount64();
 
     // Real-time Visual Console Card (Reception)
@@ -2486,6 +2489,11 @@ static void handle_exec_run(const char *req, int64_t id, DynBuf *resp) {
     free(raw_cmd);
     free(shell);
 
+    /* Spawn lock: with concurrent exec workers, another worker's
+       CreateProcess(bInheritHandles=TRUE) must never inherit THIS worker's
+       pipe write ends (its reader threads would hang until the other child
+       exits). Held only across pipe creation + spawn + write-end close. */
+    EnterCriticalSection(&g_spawn_lock);
     SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
     HANDLE hOutR = NULL, hOutW = NULL, hErrR = NULL, hErrW = NULL;
     if (!CreatePipe(&hOutR, &hOutW, &sa, 0) || !SetHandleInformation(hOutR, HANDLE_FLAG_INHERIT, 0) ||
@@ -2497,8 +2505,9 @@ static void handle_exec_run(const char *req, int64_t id, DynBuf *resp) {
         if (hErrW) CloseHandle(hErrW);
         db_free(&full_cmd);
         free(cwd);
-        InterlockedExchange(&g_cmd_executing, 0);
+        InterlockedDecrement(&g_cmd_executing);
         build_error_response(resp, id, RPC_ERR_EXEC_FAILED, "CreatePipe failed", err);
+        LeaveCriticalSection(&g_spawn_lock);
         return;
     }
 
@@ -2521,11 +2530,12 @@ static void handle_exec_run(const char *req, int64_t id, DynBuf *resp) {
 
     CloseHandle(hOutW);
     CloseHandle(hErrW);
+    LeaveCriticalSection(&g_spawn_lock);
 
     if (!started) {
         CloseHandle(hOutR);
         CloseHandle(hErrR);
-        InterlockedExchange(&g_cmd_executing, 0);
+        InterlockedDecrement(&g_cmd_executing);
         build_error_response(resp, id, RPC_ERR_EXEC_FAILED, "CreateProcessA failed", create_err);
         return;
     }
@@ -2609,7 +2619,7 @@ static void handle_exec_run(const char *req, int64_t id, DynBuf *resp) {
         agent_log(LOG_LVL_INFO, CLR_YELLOW "[EXEC END]" CLR_RESET " pid=%lu exit=%lu in %llums", child_pid, exit_code, (unsigned long long)elapsed_ms);
     }
 
-    InterlockedExchange(&g_cmd_executing, 0);
+    InterlockedDecrement(&g_cmd_executing);
 
     char *out_b64 = b64_encode((const unsigned char *)(out_utf8 ? out_utf8 : ""), out_utf8_len, NULL);
     char *err_b64 = b64_encode((const unsigned char *)(err_utf8 ? err_utf8 : ""), err_utf8_len, NULL);
@@ -5026,12 +5036,141 @@ static void sv5_end_session(void) {
     LeaveCriticalSection(&g_send_lock);
 }
 
+/* ---------- exec.run worker pool (non-blocking dispatch) ----------
+ * exec.run can run for minutes (benches whose child process hangs in
+ * BLE-scan cleanup, long tooling). Dispatching it inline stalls this
+ * single session loop: sys.ping queues behind it and the loop never
+ * reaches recv again, so even a master disconnect cannot be noticed
+ * and the agent looks wedged until manually restarted (observed on
+ * W6, 2026-12-21). exec.run therefore runs on bounded workers
+ * (max 4); only the session loop thread sends, draining a completion
+ * queue tagged with the session generation (stale completions are
+ * dropped, never sent on a new session). The master correlates
+ * responses by JSON-RPC id, so out-of-order completion is safe. */
+#define EXEC_WORKERS_MAX 4
+typedef struct ExecDone {
+    DynBuf resp;
+    uint64_t generation;
+    struct ExecDone *next;
+} ExecDone;
+typedef struct ExecJob {
+    char *req;
+    uint64_t generation;
+} ExecJob;
+static CRITICAL_SECTION g_exec_q_lock;
+static ExecDone *g_exec_q_head = NULL, *g_exec_q_tail = NULL;
+static volatile LONG g_exec_inflight = 0;
+static volatile LONG g_session_generation = 0;
+
+static DWORD WINAPI exec_worker_thread(LPVOID p) {
+    ExecJob *job = (ExecJob *)p;
+    DynBuf resp;
+    db_init(&resp, 1024);
+    bool exit_flag = false;
+    dispatch_rpc(job->req, &resp, &exit_flag);
+    free(job->req);
+    ExecDone *done = (ExecDone *)calloc(1, sizeof(ExecDone));
+    if (done) {
+        done->resp = resp;
+        done->generation = job->generation;
+        EnterCriticalSection(&g_exec_q_lock);
+        if (g_exec_q_tail) g_exec_q_tail->next = done; else g_exec_q_head = done;
+        g_exec_q_tail = done;
+        LeaveCriticalSection(&g_exec_q_lock);
+    } else {
+        db_free(&resp);
+    }
+    free(job);
+    InterlockedDecrement(&g_exec_inflight);
+    return 0;
+}
+
+static bool send_rpc_response(SOCKET s, const char *method, DynBuf *resp) {
+    if (InterlockedCompareExchange(&g_sealed, 0, 0)) {
+        bool ok = sv5_send_sealed(s, resp->data, resp->len);
+        if (ok) bw_flow_push(BW_FLOW_OUT, method, (uint64_t)resp->len);
+        return ok;
+    }
+    size_t b64_len = 0;
+    char *b64out = b64_encode((const unsigned char *)resp->data, resp->len, &b64_len);
+    if (!b64out) return false;
+    char mhex[65];
+    if (!compute_hmac_sha256_hex(g_sesskey, 32, (unsigned char *)b64out, b64_len, mhex)) { free(b64out); return false; }
+    size_t env_cap = b64_len + 128;
+    char *env = (char *)malloc(env_cap);
+    if (!env) { free(b64out); return false; }
+    snprintf(env, env_cap, "{\"v\":4,\"body_b64\":\"%s\",\"mac\":\"%s\"}", b64out, mhex);
+    bool ok = send_frame(s, env);
+    if (ok) bw_flow_push(BW_FLOW_OUT, method, (uint64_t)resp->len);
+    free(env);
+    free(b64out);
+    return ok;
+}
+
+static void exec_queue_drop_stale(uint64_t generation) {
+    ExecDone *stale = NULL;
+    EnterCriticalSection(&g_exec_q_lock);
+    ExecDone **pp = &g_exec_q_head;
+    ExecDone *prev = NULL;
+    while (*pp) {
+        ExecDone *cur = *pp;
+        if (cur->generation != generation) {
+            *pp = cur->next;
+            cur->next = stale;
+            stale = cur;
+        } else {
+            prev = cur;
+            pp = &cur->next;
+        }
+    }
+    g_exec_q_tail = prev;
+    LeaveCriticalSection(&g_exec_q_lock);
+    while (stale) {
+        ExecDone *next = stale->next;
+        db_free(&stale->resp);
+        free(stale);
+        stale = next;
+    }
+}
+
+/* Detach-then-send: never hold the queue lock across socket I/O.
+   Returns false when a send fails (caller ends the session). */
+static bool exec_queue_drain_and_send(SOCKET s, uint64_t generation) {
+    EnterCriticalSection(&g_exec_q_lock);
+    ExecDone *list = g_exec_q_head;
+    g_exec_q_head = NULL;
+    g_exec_q_tail = NULL;
+    LeaveCriticalSection(&g_exec_q_lock);
+    bool ok = true;
+    while (list) {
+        ExecDone *done = list;
+        list = done->next;
+        if (ok && done->generation == generation) {
+            if (!send_rpc_response(s, "exec.run", &done->resp)) ok = false;
+        }
+        db_free(&done->resp);
+        free(done);
+    }
+    return ok;
+}
+
+static bool session_rotation_due(void) {
+    if (!InterlockedCompareExchange(&g_sealed, 0, 0)) return false;
+    uint64_t age_ms = GetTickCount64() - g_session_start_tick;
+    EnterCriticalSection(&g_send_lock);
+    uint64_t sealed_bytes = g_sv5.bytes_sent + g_sv5.bytes_received;
+    LeaveCriticalSection(&g_send_lock);
+    return age_ms >= 24ULL * 60ULL * 60ULL * 1000ULL || sealed_bytes >= (1ULL << 30);
+}
+
 static void run_reverse_session(SOCKET s, bool *trigger_exit) {
     /* Link is up but nothing is proven yet: the green CONNECTED banner only
      * fires after mutual auth below, so auth rejections never spam it. */
     agent_log(LOG_LVL_DEBUG, "Link up to %s:%u, authenticating...", g_master_host, (unsigned int)g_master_port);
 
     g_have_sess = false;
+    uint64_t session_gen = (uint64_t)InterlockedIncrement(&g_session_generation);
+    bool was_authenticated = false;
 
     /* v4 hello: identity + fresh nonce. The PSK itself NEVER crosses the wire. */
     char agent_nonce[33];
@@ -5047,13 +5186,29 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
     /* Expect auth.challenge {master_nonce} */
     char *ch = NULL;
     if (!recv_json_frame(s, &ch)) return;
-    bw_flow_push(BW_FLOW_IN, "auth.challenge", strlen(ch));
+    size_t ch_len = strlen(ch);
     char *ch_method = json_get_string(ch, "method");
-    char *master_nonce = json_get_string(ch, "master_nonce");
-    bool ch_ok = ch_method && strcmp(ch_method, "auth.challenge") == 0 && master_nonce && strlen(master_nonce) == 32;
+    bool ch_has_err = (json_find_key(ch, "error") != NULL) || !ch_method || strcmp(ch_method, "auth.challenge") != 0;
+    char *ch_err = NULL;
+    if (ch_has_err) {
+        ch_err = json_get_string(ch, "message");
+        if (!ch_err) ch_err = json_get_string(ch, "error");
+    }
+    char *master_nonce = ch_has_err ? NULL : json_get_string(ch, "master_nonce");
+    bool ch_ok = !ch_has_err && master_nonce && strlen(master_nonce) == 32;
+    bw_flow_push(BW_FLOW_IN, ch_ok ? "auth.challenge" : "auth.error", (uint64_t)ch_len);
     free(ch_method);
     free(ch);
-    if (!ch_ok) { if (master_nonce) free(master_nonce); return; }
+    if (!ch_ok) {
+        if (ch_err && ch_err[0]) {
+            agent_log(LOG_LVL_DEBUG, "Auth challenge rejected: %s", ch_err);
+            bw_note_error(ch_err);
+        }
+        free(ch_err);
+        free(master_nonce);
+        return;
+    }
+    free(ch_err);
 
     /* Prove PSK possession: HMAC(psk, agent_nonce + master_nonce + agent_id) */
     char rab[32 + 32 + 64 + 1];
@@ -5071,23 +5226,41 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
     /* Expect auth.confirm; verify the MASTER (mutual auth) */
     char *cf = NULL;
     if (!recv_json_frame(s, &cf)) { free(master_nonce); return; }
-    bw_flow_push(BW_FLOW_IN, "auth.confirm", strlen(cf));
+    size_t cf_len = strlen(cf);
     char *cf_method = json_get_string(cf, "method");
-    char *peer_h = json_get_string(cf, "hmac");
-    char *cf_channel = json_get_string(cf, "channel");
+    bool cf_has_err = (json_find_key(cf, "error") != NULL) || !cf_method || strcmp(cf_method, "auth.confirm") != 0;
+    char *cf_err = NULL;
+    if (cf_has_err) {
+        cf_err = json_get_string(cf, "message");
+        if (!cf_err) cf_err = json_get_string(cf, "error");
+    }
+    char *peer_h = cf_has_err ? NULL : json_get_string(cf, "hmac");
+    char *cf_channel = cf_has_err ? NULL : json_get_string(cf, "channel");
     bool want_sealed = cf_channel && strcmp(cf_channel, "sealed") == 0;
     if (cf_channel) free(cf_channel);
     char rab2[32 + 32 + 64 + 1];
     snprintf(rab2, sizeof(rab2), "%s%s%s", master_nonce, agent_nonce, g_agent_id);
     char expect2[65];
-    bool cf_ok = cf_method && strcmp(cf_method, "auth.confirm") == 0 && peer_h
+    bool cf_ok = !cf_has_err && peer_h
         && compute_hmac_sha256_hex((unsigned char *)g_psk_token, strlen(g_psk_token),
                                    (unsigned char *)rab2, strlen(rab2), expect2)
         && constant_time_eq(peer_h, expect2);
+    bw_flow_push(BW_FLOW_IN, cf_ok ? "auth.confirm" : "auth.error", (uint64_t)cf_len);
     free(cf_method);
     free(peer_h);
     free(cf);
-    if (!cf_ok) { free(master_nonce); bw_note_error("master auth failed"); return; }
+    if (!cf_ok) {
+        free(master_nonce);
+        if (cf_err && cf_err[0]) {
+            agent_log(LOG_LVL_DEBUG, "Auth confirm rejected: %s", cf_err);
+            bw_note_error(cf_err);
+        } else {
+            bw_note_error("master auth failed");
+        }
+        free(cf_err);
+        return;
+    }
+    free(cf_err);
     InterlockedExchange(&g_sealed, 0);
     if (want_sealed) {
         free(master_nonce);
@@ -5109,14 +5282,40 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
         free(master_nonce);
     }
     g_have_sess = true;
+    { /* TCP keepalive: a peer that stalls mid-frame must not leave recv_all
+         blocked until OS timeouts (hours). Idle-detect only. */
+        struct tcp_keepalive kal;
+        DWORD kal_bytes = 0;
+        kal.onoff = 1;
+        kal.keepalivetime = 15000;
+        kal.keepaliveinterval = 5000;
+        WSAIoctl(s, SIO_KEEPALIVE_VALS, &kal, sizeof(kal), NULL, 0, &kal_bytes, NULL, NULL);
+    }
     g_session_start_tick = GetTickCount64();
     InterlockedExchange(&g_conn_state, BW_STATE_CONNECTED);
+    was_authenticated = true;
     bw_note_error("");
     agent_log(LOG_LVL_INFO, "Mutual auth complete as '%s'; session key derived.", g_agent_id);
     agent_log(LOG_LVL_INFO, CLR_GREEN CLR_BOLD "[CONNECTED]" CLR_RESET " Connected to Master at %s:%u channel=%s (Zero-latency queue ready)", g_master_host, (unsigned int)g_master_port,
               InterlockedCompareExchange(&g_sealed, 0, 0) ? "sealed" : "plain"); SetConsoleTitleA("Bridge Agent [CONNECTED - Ready]");
 
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1 && !(*trigger_exit)) {
+        if (!exec_queue_drain_and_send(s, session_gen)) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 250000;
+        int sel = select(0, &rfds, NULL, NULL, &tv);
+        if (sel == 0) {
+            if (session_rotation_due()) {
+                agent_log(LOG_LVL_INFO, "sealed session rotation");
+                break;
+            }
+            continue;
+        }
+        if (sel < 0) break;
         uint8_t prefix[4];
         if (!recv_all(s, (char *)prefix, 4)) break;
 
@@ -5215,6 +5414,49 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
             console_log_packet_rx(id, short_method, summary);
         }
 
+        if (strcmp(short_method, "exec.run") == 0) {
+            /* Long-running: hand to a bounded worker; the loop stays
+               responsive (ping, reconnect) while it runs. */
+            bool handled = false;
+            if (InterlockedIncrement(&g_exec_inflight) <= EXEC_WORKERS_MAX) {
+                ExecJob *job = (ExecJob *)calloc(1, sizeof(ExecJob));
+                HANDLE th = NULL;
+                if (job) {
+                    job->req = req;
+                    job->generation = session_gen;
+                    th = CreateThread(NULL, 64 * 1024, exec_worker_thread, job, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+                }
+                if (th) {
+                    CloseHandle(th);
+                    handled = true;
+                    req = NULL; /* worker owns req now */
+                } else {
+                    if (job) free(job);
+                    InterlockedDecrement(&g_exec_inflight);
+                }
+            } else {
+                InterlockedDecrement(&g_exec_inflight);
+            }
+            if (!handled) {
+                DynBuf resp;
+                db_init(&resp, 1024);
+                build_error_response(&resp, id, RPC_ERR_EXEC_FAILED, "agent busy or exec worker spawn failed", 0);
+                bool ok = send_rpc_response(s, short_method, &resp);
+                db_free(&resp);
+                free(req);
+                req = NULL;
+                if (method) free(method);
+                if (!ok) break;
+            } else {
+                if (method) free(method);
+            }
+            if (handled && session_rotation_due()) {
+                agent_log(LOG_LVL_INFO, "sealed session rotation");
+                break;
+            }
+            continue;
+        }
+
         uint64_t t_start = GetTickCount64();
         DynBuf resp;
         db_init(&resp, 1024);
@@ -5226,28 +5468,7 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
             if (strcmp(short_method, "sys.ping") != 0 && strcmp(short_method, "exec.run") != 0) {
                 console_log_packet_tx(id, short_method, 0, elapsed, resp.len);
             }
-            bool ok = false;
-            if (InterlockedCompareExchange(&g_sealed, 0, 0)) {
-                ok = sv5_send_sealed(s, resp.data, resp.len);
-                if (ok) bw_flow_push(BW_FLOW_OUT, short_method, (uint64_t)resp.len);
-            } else {
-                size_t b64_len = 0;
-                char *b64out = (char *)b64_encode((const unsigned char *)resp.data, resp.len, &b64_len);
-                if (b64out) {
-                    char mhex[65];
-                    if (compute_hmac_sha256_hex(g_sesskey, 32, (unsigned char *)b64out, b64_len, mhex)) {
-                        size_t env_cap = b64_len + 128;
-                        char *env = (char *)malloc(env_cap);
-                        if (env) {
-                            snprintf(env, env_cap, "{\"v\":4,\"body_b64\":\"%s\",\"mac\":\"%s\"}", b64out, mhex);
-                            ok = send_frame(s, env);
-                            if (ok) bw_flow_push(BW_FLOW_OUT, short_method, (uint64_t)resp.len);
-                            free(env);
-                        }
-                    }
-                    free(b64out);
-                }
-            }
+            bool ok = send_rpc_response(s, short_method, &resp);
             db_free(&resp);
             if (method) free(method);
             if (!ok) {
@@ -5258,15 +5479,9 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
             if (method) free(method);
         }
 
-        if (InterlockedCompareExchange(&g_sealed, 0, 0)) {
-            uint64_t age_ms = GetTickCount64() - g_session_start_tick;
-            EnterCriticalSection(&g_send_lock);
-            uint64_t sealed_bytes = g_sv5.bytes_sent + g_sv5.bytes_received;
-            LeaveCriticalSection(&g_send_lock);
-            if (age_ms >= 24ULL * 60ULL * 60ULL * 1000ULL || sealed_bytes >= (1ULL << 30)) {
-                agent_log(LOG_LVL_INFO, "sealed session rotation");
-                break;
-            }
+        if (session_rotation_due()) {
+            agent_log(LOG_LVL_INFO, "sealed session rotation");
+            break;
         }
 
         if (*trigger_exit) {
@@ -5276,8 +5491,12 @@ static void run_reverse_session(SOCKET s, bool *trigger_exit) {
         }
     }
     g_have_sess = false;
+    exec_queue_drop_stale(session_gen);
     sv5_end_session();
-    agent_log(LOG_LVL_INFO, CLR_YELLOW "[SESSION END]" CLR_RESET " Session closed. Reconnecting..."); SetConsoleTitleA("Bridge Agent [RECONNECTING...]");
+    if (was_authenticated) {
+        agent_log(LOG_LVL_INFO, CLR_YELLOW "[SESSION END]" CLR_RESET " Session closed. Reconnecting...");
+        SetConsoleTitleA("Bridge Agent [RECONNECTING...]");
+    }
 }
 
 /* =========================================================================
@@ -5392,7 +5611,19 @@ int bw_drain_logs(uint64_t *last_seq, bw_log_cb cb, void *ctx) {
     return 0;
 }
 
+static void sleep_interruptible(DWORD ms) {
+    DWORD elapsed = 0;
+    while (elapsed < ms
+           && InterlockedCompareExchange(&g_running, 1, 1) == 1
+           && InterlockedCompareExchange(&g_manual_reconnect, 0, 0) == 0) {
+        DWORD step = (ms - elapsed > 100) ? 100 : (ms - elapsed);
+        Sleep(step);
+        elapsed += step;
+    }
+}
+
 void bw_force_reconnect(void) {
+    InterlockedExchange(&g_manual_reconnect, 1);
     SOCKET s = g_session_sock;
     if (s != INVALID_SOCKET) {
         shutdown(s, SD_BOTH);
@@ -5627,6 +5858,8 @@ int main(int argc, char *argv[]) {
     InterlockedExchange(&g_flow_ready, 1);
     InitializeCriticalSection(&g_telemetry_lock);
     InitializeCriticalSection(&g_send_lock);
+    InitializeCriticalSection(&g_exec_q_lock);
+    InitializeCriticalSection(&g_spawn_lock);
     init_telemetry_ring();
     init_gpu_telemetry();
     InitializeCriticalSection(&g_drift_sentinel_lock);
@@ -5686,7 +5919,10 @@ int main(int argc, char *argv[]) {
     while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) {
-            Sleep(backoff_ms);
+            sleep_interruptible(backoff_ms);
+            if (InterlockedExchange(&g_manual_reconnect, 0) != 0) {
+                backoff_ms = 1000;
+            }
             continue;
         }
 
@@ -5703,13 +5939,16 @@ int main(int argc, char *argv[]) {
         }
 
         if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
-            backoff_ms = 1000;
             g_session_sock = s;
             InterlockedExchange(&g_conn_state, BW_STATE_CONNECTING);
             bool trigger_exit = false;
+            uint64_t sess_t0 = GetTickCount64();
+            InterlockedExchange(&g_manual_reconnect, 0);
             run_reverse_session(s, &trigger_exit);
             g_session_sock = INVALID_SOCKET;
-            if (InterlockedCompareExchange(&g_conn_state, BW_STATE_IDLE, BW_STATE_IDLE) == BW_STATE_CONNECTED)
+            bool was_conn = (InterlockedCompareExchange(&g_conn_state, BW_STATE_IDLE, BW_STATE_IDLE) == BW_STATE_CONNECTED);
+            uint64_t sess_dur = GetTickCount64() - sess_t0;
+            if (was_conn)
                 bw_note_error("connection lost");
             InterlockedExchange(&g_conn_state, BW_STATE_IDLE);
             g_reconnect_count++;
@@ -5717,12 +5956,31 @@ int main(int argc, char *argv[]) {
             if (trigger_exit) {
                 break;
             }
+            bool manual = (InterlockedCompareExchange(&g_manual_reconnect, 0, 0) != 0);
+            if ((was_conn && sess_dur >= 5000ULL) || manual) {
+                backoff_ms = 1000;
+                if (!manual) {
+                    sleep_interruptible(1000);
+                }
+                InterlockedExchange(&g_manual_reconnect, 0);
+            } else {
+                sleep_interruptible(backoff_ms);
+                if (InterlockedExchange(&g_manual_reconnect, 0) != 0) {
+                    backoff_ms = 1000;
+                } else {
+                    backoff_ms = (backoff_ms < 16000) ? (backoff_ms * 2) : 16000;
+                }
+            }
         } else {
             closesocket(s);
             bw_note_error("master unreachable");
             agent_log(LOG_LVL_DEBUG, "Connection attempt failed; retrying in %lums...", (unsigned long)backoff_ms);
-            Sleep(backoff_ms);
-            backoff_ms = (backoff_ms < 16000) ? (backoff_ms * 2) : 16000;
+            sleep_interruptible(backoff_ms);
+            if (InterlockedExchange(&g_manual_reconnect, 0) != 0) {
+                backoff_ms = 1000;
+            } else {
+                backoff_ms = (backoff_ms < 16000) ? (backoff_ms * 2) : 16000;
+            }
         }
     }
 
