@@ -27,6 +27,7 @@ from contextvars import ContextVar
 from typing import Dict, Any, Optional, List
 
 import sealed_v5
+import bridge_cluster
 
 
 def _psk_from_token(token: str) -> bytes:
@@ -144,6 +145,8 @@ class RemoteAgentBridge:
         self.lock = threading.Lock()
         self.running = True
         self.connected_event = threading.Event()
+        self._bind_ready = threading.Event()
+        self._bind_error: Optional[BaseException] = None
 
     @property
     def is_connected(self) -> bool:
@@ -171,7 +174,7 @@ class RemoteAgentBridge:
         s = self._sole_session()
         return dict(s.info) if s else {}
 
-    def start_server(self):
+    def start_server(self, wait_bind: float = 5.0):
         if not self.token:
             raise RuntimeError('PSK required: pass token=... (CLI --token or OPENBRIDGE_PSK env). Refusing to listen unauthenticated.')
         if len(self.token) < 20:
@@ -181,14 +184,52 @@ class RemoteAgentBridge:
                              '(e.g. python -c "import secrets; print(secrets.token_urlsafe(32))") on the bridge '
                              'and every agent.\n')
             sys.stderr.flush()
+        self.running = True
+        self._bind_ready.clear()
+        self._bind_error = None
         t = threading.Thread(target=self._server_loop, daemon=True)
         t.start()
+        if wait_bind and wait_bind > 0:
+            self._bind_ready.wait(timeout=wait_bind)
+            if self._bind_error is not None:
+                raise self._bind_error
+
+    def stop_server(self):
+        self.running = False
+        srv = self.server_sock
+        self.server_sock = None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        with self.lock:
+            sessions = list(self.agents.values())
+        for sess in sessions:
+            sess.alive = False
+            try:
+                sess.sock.close()
+            except OSError:
+                pass
 
     def _server_loop(self):
         self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_sock.bind((self.host, self.port))
-        self.server_sock.listen(16)
+        try:
+            bridge_cluster.apply_exclusive_bind(self.server_sock)
+            self.server_sock.bind((self.host, self.port))
+            if self.port == 0:
+                self.port = int(self.server_sock.getsockname()[1])
+            self.server_sock.listen(16)
+        except OSError as e:
+            self._bind_error = e
+            try:
+                self.server_sock.close()
+            except OSError:
+                pass
+            self.server_sock = None
+            self._bind_ready.set()
+            return
+        self._bind_ready.set()
         sys.stderr.write(f"[BridgeServer] v{PROTOCOL_VERSION} listening for agents on {self.host}:{self.port} (max {self.max_agents})...\n")
         sys.stderr.write("[BridgeServer] WARNING: v4 frames are authenticated (mutual HMAC), NOT encrypted. Keep this link on a trusted LAN: a passive observer sees RPC payloads (screenshots, files, commands).\n")
         sys.stderr.flush()
@@ -575,6 +616,96 @@ class RemoteAgentBridge:
 
 # Initialize global bridge
 bridge = RemoteAgentBridge()
+
+_cluster_state: Dict[str, Any] = {
+    "role": "master",
+    "version": PROTOCOL_VERSION,
+    "registry": None,
+    "master_lock": None,
+    "ipc_server": None,
+    "psk_fingerprint": None,
+    "ghost_ttl": 60.0,
+}
+
+
+def set_cluster_context(
+    role: Optional[str] = None,
+    version: Optional[str] = None,
+    registry: Optional[Any] = None,
+    master_lock: Optional[Any] = None,
+    ipc_server: Optional[Any] = None,
+    psk_fingerprint: Optional[str] = None,
+    ghost_ttl: Optional[float] = None,
+) -> None:
+    if role is not None:
+        _cluster_state["role"] = role
+    if version is not None:
+        _cluster_state["version"] = version
+    if registry is not None or role is not None:
+        if registry is not None:
+            _cluster_state["registry"] = registry
+    if master_lock is not None:
+        _cluster_state["master_lock"] = master_lock
+    if ipc_server is not None:
+        _cluster_state["ipc_server"] = ipc_server
+    if psk_fingerprint is not None:
+        _cluster_state["psk_fingerprint"] = psk_fingerprint
+    if ghost_ttl is not None:
+        _cluster_state["ghost_ttl"] = float(ghost_ttl)
+
+
+def _get_cluster_metadata() -> Dict[str, Any]:
+    reg = _cluster_state.get("registry")
+    role = _cluster_state.get("role", "master")
+    ver = _cluster_state.get("version", PROTOCOL_VERSION)
+    if reg is not None:
+        return reg.build_cluster_report(
+            self_pid=os.getpid(),
+            self_role=role,
+            self_version=ver,
+            self_psk_fp=_cluster_state.get("psk_fingerprint"),
+            ttl_s=float(_cluster_state.get("ghost_ttl", 60.0)),
+            check_legacy_listener=(role == "proxy"),
+        )
+    return {
+        "instance_role": role,
+        "instance_pid": os.getpid(),
+        "instance_version": ver,
+        "master_pid": os.getpid() if role in ("master", "daemon") else None,
+        "cluster_instances": [],
+        "multi_instance_warning": None,
+    }
+
+
+def _maybe_enrich_error_output(raw: str) -> str:
+    if not isinstance(raw, str):
+        return raw
+    if (
+        "-32001" not in raw
+        and "-32003" not in raw
+        and "-32010" not in raw
+        and "disconnected" not in raw.lower()
+    ):
+        return raw
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(obj, dict):
+        return raw
+    err = obj.get("error")
+    should_enrich = obj.get("status") == "disconnected"
+    if isinstance(err, dict):
+        code = err.get("code")
+        msg = str(err.get("message", "")).lower()
+        if code in (-32001, -32003, -32010) or "disconnected" in msg:
+            should_enrich = True
+    elif isinstance(err, str) and "disconnected" in err.lower():
+        should_enrich = True
+    if not should_enrich:
+        return raw
+    obj.update(_get_cluster_metadata())
+    return json.dumps(obj, indent=2)
 
 # =========================================================================
 # MCP PROTOCOL DEFINITIONS & SCHEMAS
@@ -972,6 +1103,15 @@ MCP_TOOLS = [
     }
 ]
 
+_AGENT_PROPERTY_SCHEMA = {
+    "type": "string",
+    "description": "Optional target agent ID (e.g. 'PC-LAN') when multiple agents are connected."
+}
+for _tool in MCP_TOOLS:
+    _schema = _tool.setdefault("inputSchema", {"type": "object", "properties": {}, "required": []})
+    _props = _schema.setdefault("properties", {})
+    _props.setdefault("agent", dict(_AGENT_PROPERTY_SCHEMA))
+
 # =========================================================================
 # TOOL EXECUTION LOGIC
 # =========================================================================
@@ -980,9 +1120,26 @@ def handle_tool_call(tool_name: str, args: Dict[str, Any], agent_id: Optional[st
     # None inherits the outer context (nested tool calls keep their target);
     # an explicit agent always wins. Top level with 2+ agents and no agent
     # still resolves to ambiguity via _resolve(None) in send paths.
+    if isinstance(args, dict) and "agent" in args:
+        args = dict(args)
+        arg_agent = args.pop("agent", None)
+        if isinstance(arg_agent, str):
+            arg_agent = arg_agent.strip() or None
+        if agent_id is None:
+            agent_id = arg_agent
+    if agent_id is not None and not _valid_agent_id(agent_id):
+        return json.dumps({
+            "error": {
+                "code": -32602,
+                "message": "Invalid agent ID. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+            }
+        }, indent=2)
     token = _agent_ctx.set(agent_id if agent_id is not None else _agent_ctx.get())
     try:
-        return _dispatch_tool_call(tool_name, args)
+        out = _dispatch_tool_call(tool_name, args)
+        if tool_name != "remote_status":
+            return _maybe_enrich_error_output(out)
+        return out
     finally:
         _agent_ctx.reset(token)
 
@@ -993,6 +1150,7 @@ def _dispatch_tool_call(tool_name: str, args: Dict[str, Any]) -> str:
         primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
         agents = bridge.list_agents()
         target = _agent_ctx.get()
+        cluster_meta = _get_cluster_metadata()
 
         if target is not None or len(agents) == 1:
             wanted = target or (agents[0]['agent_id'] if agents else None)
@@ -1002,7 +1160,8 @@ def _dispatch_tool_call(tool_name: str, args: Dict[str, Any]) -> str:
                     "status": "disconnected",
                     "message": f"No connected agent '{wanted}'." if wanted else "No remote agent currently connected.",
                     "connected_agents": known,
-                    "master_listening_on": f"{bridge.host}:{bridge.port}"
+                    "master_listening_on": f"{bridge.host}:{bridge.port}",
+                    **cluster_meta,
                 }, indent=2)
             info = next(a for a in agents if a['agent_id'] == wanted)
             # Measure RTT ping latency
@@ -1021,7 +1180,8 @@ def _dispatch_tool_call(tool_name: str, args: Dict[str, Any]) -> str:
                 "master_lan_ips": lan_ips,
                 "agent_pid": info.get("pid"),
                 "agent_uptime_ms": pong.get("uptime_ms", 0),
-                "connected_agents": known
+                "connected_agents": known,
+                **cluster_meta,
             }, indent=2)
         elif not agents:
             return json.dumps({
@@ -1031,7 +1191,8 @@ def _dispatch_tool_call(tool_name: str, args: Dict[str, Any]) -> str:
                 "detected_master_lan_ips": lan_ips,
                 "launch_command_powershell": f"Start-Process .\\agent.exe -ArgumentList '--host {primary_ip} --port {bridge.port} --token <YOUR_PSK> --agent-id <PC_NAME>'",
                 "launch_command_cmd": f"agent.exe --host {primary_ip} --port {bridge.port} --token <YOUR_PSK> --agent-id <PC_NAME>",
-                "psk_note": "Use the PSK configured on this master (--token / OPENBRIDGE_PSK). It is never printed."
+                "psk_note": "Use the PSK configured on this master (--token / OPENBRIDGE_PSK). It is never printed.",
+                **cluster_meta,
             }, indent=2)
         else:
             return json.dumps({
@@ -1040,7 +1201,8 @@ def _dispatch_tool_call(tool_name: str, args: Dict[str, Any]) -> str:
                 "agents": agents,
                 "master_listening_on": f"{bridge.host}:{bridge.port}",
                 "master_lan_ips": lan_ips,
-                "note": "Pass agent=<agent_id> to target one PC."
+                "note": "Pass agent=<agent_id> to target one PC.",
+                **cluster_meta,
             }, indent=2)
 
     elif tool_name == "remote_network_helper":
@@ -1416,6 +1578,14 @@ def _dispatch_tool_call(tool_name: str, args: Dict[str, Any]) -> str:
         }, indent=2)
 
     elif tool_name == "remote_update_agent":
+        if isinstance(bridge, bridge_cluster.ProxyBridgeAdapter):
+            timeout_sec = float(args.get("timeout_seconds", 20.0))
+            return bridge.call_tool(
+                "remote_update_agent",
+                args,
+                agent_id=_agent_ctx.get(),
+                timeout=timeout_sec + 60.0,
+            )
         # Resolve the target first: explicit agent, or single connected agent.
         # Ambiguous multi-agent calls fail here (explicit routing, never broadcast).
         _upd_sess = bridge._resolve(_agent_ctx.get())
@@ -1578,6 +1748,8 @@ def _dispatch_tool_call(tool_name: str, args: Dict[str, Any]) -> str:
 
 
 def main():
+    global bridge
+
     parser = argparse.ArgumentParser(description="BridgeWindows MCP Server")
     parser.add_argument("--host", default=DEFAULT_LISTEN_HOST, help="TCP listen host for agent connection")
     parser.add_argument("--port", type=int, default=DEFAULT_LISTEN_PORT, help="TCP listen port for agent connection")
@@ -1585,122 +1757,397 @@ def main():
     parser.add_argument("--max-agents", type=int, default=MAX_AGENTS_DEFAULT, help="Max simultaneous agents")
     parser.add_argument("--require-sealed", action="store_true",
                         help="Require v5 sealed channel (or OPENBRIDGE_REQUIRE_SEALED=1 env)")
+    parser.add_argument("--role", choices=["auto", "master", "proxy"], default="auto",
+                        help="Cluster role: auto (master with proxy fallback), master, or proxy")
+    parser.add_argument("--ipc-port", type=int, default=0,
+                        help="Local 127.0.0.1 IPC port for master mode (0 = ephemeral)")
+    parser.add_argument("--ghost-ttl", type=float, default=60.0,
+                        help="Seconds before a silent registered instance is treated as a ghost (default 60)")
+    parser.add_argument("--no-reap", action="store_true",
+                        help="Disable automatic ghost instance reaping")
+    parser.add_argument("--registry-path", default=None,
+                        help="Override shared instance registry JSON path")
     args = parser.parse_args()
 
     token = args.token or os.environ.get("OPENBRIDGE_PSK")
     if not token:
         parser.error("PSK required: pass --token <psk> or set OPENBRIDGE_PSK. The same PSK goes on every agent.exe command line.")
-    bridge.host = args.host
-    bridge.port = args.port
-    bridge.token = token
-    bridge.max_agents = max(1, args.max_agents)
-    bridge.require_sealed = bool(args.require_sealed or os.environ.get("OPENBRIDGE_REQUIRE_SEALED") == "1")
-    bridge.start_server()
 
-    # Read MCP JSON-RPC requests from stdin line by line
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
+    max_agents = max(1, args.max_agents)
+    require_sealed = bool(args.require_sealed or os.environ.get("OPENBRIDGE_REQUIRE_SEALED") == "1")
+    ghost_ttl = max(5.0, float(args.ghost_ttl))
+    psk_fp = bridge_cluster.psk_fingerprint(token)
+    registry = bridge_cluster.InstanceRegistry(port=args.port, path=args.registry_path)
+    master_lock = bridge_cluster.SingleMasterLock(args.port)
+    parent_pid = os.getppid()
+    parent_meta = bridge_cluster.get_process_meta(parent_pid)
+    parent_ct = parent_meta.get("creation_time_100ns")
+
+    if not args.no_reap:
         try:
-            req = json.loads(line)
+            registry.reap_ghosts(ttl_s=ghost_ttl, parent_grace_s=15.0)
+        except Exception as e:
+            sys.stderr.write(f"[BridgeCluster] Initial ghost reap warning: {e}\n")
+            sys.stderr.flush()
+
+    promote_lock = threading.Lock()
+    stop_event = threading.Event()
+    cleanup_done = threading.Event()
+
+    def _try_become_master(strict: bool = False) -> Optional[RemoteAgentBridge]:
+        global bridge
+        with promote_lock:
+            if _cluster_state.get("role") == "master" and _cluster_state.get("ipc_server") is not None:
+                return bridge if isinstance(bridge, RemoteAgentBridge) else None
+            if not master_lock.acquire(timeout_ms=0):
+                if strict:
+                    existing = registry.find_master(exclude_pid=os.getpid())
+                    info = f" (active master pid={existing['pid']})" if existing else ""
+                    raise RuntimeError(f"Another BridgeWindows master already holds lock for port {args.port}{info}")
+                return None
+
+            new_bridge = RemoteAgentBridge(
+                host=args.host,
+                port=args.port,
+                token=token,
+                max_agents=max_agents,
+                require_sealed=require_sealed,
+            )
+            try:
+                new_bridge.start_server()
+            except OSError as e:
+                master_lock.release()
+                if strict:
+                    raise
+                sys.stderr.write(f"[BridgeCluster] Cannot bind agent port {args.port} ({e}); falling back to proxy mode.\n")
+                sys.stderr.flush()
+                return None
+
+            ipc_srv = bridge_cluster.MasterIPCServer(
+                bridge=new_bridge,
+                registry=registry,
+                token=token,
+                ipc_port=args.ipc_port,
+                role="master",
+                version=PROTOCOL_VERSION,
+                tool_handler=handle_tool_call,
+            )
+            try:
+                bound_ipc_port = ipc_srv.start()
+            except OSError as e:
+                new_bridge.stop_server()
+                master_lock.release()
+                if strict:
+                    raise
+                sys.stderr.write(f"[BridgeCluster] Cannot bind IPC port ({e}); falling back to proxy mode.\n")
+                sys.stderr.flush()
+                return None
+
+            bridge = new_bridge
+            set_cluster_context(
+                role="master",
+                version=PROTOCOL_VERSION,
+                registry=registry,
+                master_lock=master_lock,
+                ipc_server=ipc_srv,
+                psk_fingerprint=psk_fp,
+                ghost_ttl=ghost_ttl,
+            )
+            registry.register(
+                pid=os.getpid(),
+                role="master",
+                version=PROTOCOL_VERSION,
+                ipc_port=bound_ipc_port,
+                token=token,
+                parent_pid=parent_pid,
+                parent_creation_time_100ns=parent_ct,
+            )
+            sys.stderr.write(
+                f"[BridgeCluster] Running as MASTER pid={os.getpid()} agent_port={args.port} ipc_port={bound_ipc_port}\n"
+            )
+            sys.stderr.flush()
+            return new_bridge
+
+    def _on_master_lost() -> Any:
+        if args.role != "auto" or stop_event.is_set():
+            return None
+        if not args.no_reap:
+            try:
+                registry.reap_ghosts(ttl_s=ghost_ttl, parent_grace_s=15.0)
+            except Exception:
+                pass
+        promoted = _try_become_master(strict=False)
+        if promoted is not None:
+            sys.stderr.write(f"[BridgeCluster] Promoted proxy pid={os.getpid()} -> MASTER on port {args.port}\n")
+            sys.stderr.flush()
+            return promoted
+        return registry.find_master(exclude_pid=os.getpid()) is not None
+
+    def _cleanup() -> None:
+        if cleanup_done.is_set():
+            return
+        cleanup_done.set()
+        stop_event.set()
+        ipc_srv = _cluster_state.get("ipc_server")
+        if ipc_srv is not None:
+            try:
+                ipc_srv.stop()
+            except Exception:
+                pass
+            _cluster_state["ipc_server"] = None
+        if isinstance(bridge, RemoteAgentBridge):
+            try:
+                bridge.stop_server()
+            except Exception:
+                pass
+        try:
+            registry.unregister(os.getpid())
         except Exception:
-            continue
-
-        method = req.get("method")
-        msg_id = req.get("id")
-
-        if method == "initialize":
-            resp = {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": {
-                        "name": "bridge-windows",
-                        "version": "4.0.0"
-                    },
-                    "capabilities": {
-                        "tools": {}
-                    }
-                }
-            }
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
-
-        elif method == "notifications/initialized":
+            pass
+        try:
+            master_lock.release()
+        except Exception:
             pass
 
-        elif method == "ping":
-            resp = {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {}
-            }
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+    if args.role == "master":
+        try:
+            _try_become_master(strict=True)
+        except Exception as e:
+            sys.stderr.write(f"[BridgeCluster] Master startup failed: {e}\n")
+            sys.stderr.flush()
+            _cleanup()
+            sys.exit(1)
+    elif args.role == "proxy":
+        bridge = bridge_cluster.ProxyBridgeAdapter(
+            registry=registry,
+            token=token,
+            on_master_lost=None,
+            agent_ctx_getter=_agent_ctx.get,
+            host=args.host,
+        )
+        set_cluster_context(
+            role="proxy",
+            version=PROTOCOL_VERSION,
+            registry=registry,
+            master_lock=master_lock,
+            psk_fingerprint=psk_fp,
+            ghost_ttl=ghost_ttl,
+        )
+        registry.register(
+            pid=os.getpid(),
+            role="proxy",
+            version=PROTOCOL_VERSION,
+            ipc_port=None,
+            token=token,
+            parent_pid=parent_pid,
+            parent_creation_time_100ns=parent_ct,
+        )
+        sys.stderr.write(f"[BridgeCluster] Running as PROXY pid={os.getpid()} for agent_port={args.port}\n")
+        sys.stderr.flush()
+    else:
+        if _try_become_master(strict=False) is None:
+            bridge = bridge_cluster.ProxyBridgeAdapter(
+                registry=registry,
+                token=token,
+                on_master_lost=_on_master_lost,
+                agent_ctx_getter=_agent_ctx.get,
+                host=args.host,
+            )
+            set_cluster_context(
+                role="proxy",
+                version=PROTOCOL_VERSION,
+                registry=registry,
+                master_lock=master_lock,
+                psk_fingerprint=psk_fp,
+                ghost_ttl=ghost_ttl,
+            )
+            registry.register(
+                pid=os.getpid(),
+                role="proxy",
+                version=PROTOCOL_VERSION,
+                ipc_port=None,
+                token=token,
+                parent_pid=parent_pid,
+                parent_creation_time_100ns=parent_ct,
+            )
+            sys.stderr.write(f"[BridgeCluster] Master active; running as PROXY pid={os.getpid()} for agent_port={args.port}\n")
+            sys.stderr.flush()
 
-        elif method == "tools/list":
-            resp = {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "tools": MCP_TOOLS
-                }
-            }
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+    def _maintenance_loop() -> None:
+        interval = min(5.0, max(1.0, ghost_ttl / 4.0))
+        while not stop_event.wait(interval):
+            # Parent PID watchdog: exit cleanly if parent IDE/host died
+            if parent_pid > 0 and not bridge_cluster.is_pid_alive(parent_pid, parent_ct):
+                sys.stderr.write(f"[BridgeCluster] Parent PID {parent_pid} exited; shutting down cleanly.\n")
+                sys.stderr.flush()
+                _cleanup()
+                os._exit(0)
 
-        elif method == "tools/call":
-            params = req.get("params", {})
-            tool_name = params.get("name", "")
-            tool_args = params.get("arguments", {})
-            agent_id = params.get("agent")
-            if agent_id is not None and not _valid_agent_id(agent_id):
-                agent_id = None
             try:
-                text_result = handle_tool_call(tool_name, tool_args, agent_id=agent_id)
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": text_result
-                            }
-                        ]
-                    }
-                }
-            except Exception as e:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "isError": True,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": f"Tool execution failed: {str(e)}"
-                            }
-                        ]
-                    }
-                }
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+                cur_role = _cluster_state.get("role", "proxy")
+                ipc_srv = _cluster_state.get("ipc_server")
+                cur_ipc_port = ipc_srv.ipc_port if ipc_srv is not None else None
+                cur_agents = [a["agent_id"] for a in bridge.list_agents()] if cur_role == "master" else []
+                registry.heartbeat(
+                    pid=os.getpid(),
+                    role=cur_role,
+                    ipc_port=cur_ipc_port,
+                    agents=cur_agents,
+                    version=PROTOCOL_VERSION,
+                )
+            except Exception:
+                pass
 
-        else:
-            if msg_id is not None:
+            if not args.no_reap:
+                try:
+                    registry.reap_ghosts(ttl_s=ghost_ttl, parent_grace_s=15.0)
+                except Exception:
+                    pass
+
+            if args.role == "auto" and _cluster_state.get("role") == "proxy":
+                if registry.find_master(exclude_pid=os.getpid()) is None:
+                    _on_master_lost()
+
+    maint_thread = threading.Thread(target=_maintenance_loop, daemon=True)
+    maint_thread.start()
+
+    try:
+        # Read MCP JSON-RPC requests from stdin line by line
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception:
+                continue
+
+            method = req.get("method")
+            msg_id = req.get("id")
+
+            if method == "initialize":
                 resp = {
                     "jsonrpc": "2.0",
                     "id": msg_id,
-                    "error": {
-                        "code": -32601,
-                        "message": f"Method not found: {method}"
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "serverInfo": {
+                            "name": "bridge-windows",
+                            "version": "4.0.0"
+                        },
+                        "capabilities": {
+                            "tools": {}
+                        }
                     }
                 }
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
+
+            elif method == "notifications/initialized":
+                pass
+
+            elif method == "ping":
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {}
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+
+            elif method == "tools/list":
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "tools": MCP_TOOLS
+                    }
+                }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+
+            elif method == "tools/call":
+                params = req.get("params", {})
+                tool_name = params.get("name", "")
+                raw_args = params.get("arguments")
+                tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                arg_agent = tool_args.pop("agent", None)
+                agent_id = params.get("agent")
+                if isinstance(agent_id, str):
+                    agent_id = agent_id.strip() or None
+                if agent_id is None:
+                    agent_id = arg_agent
+                    if isinstance(agent_id, str):
+                        agent_id = agent_id.strip() or None
+                if agent_id is not None and not _valid_agent_id(agent_id):
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "isError": True,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps({
+                                        "error": {
+                                            "code": -32602,
+                                            "message": "Invalid agent ID. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+                                        }
+                                    }, indent=2)
+                                }
+                            ]
+                        }
+                    }
+                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.flush()
+                    continue
+                try:
+                    text_result = handle_tool_call(tool_name, tool_args, agent_id=agent_id)
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": text_result
+                                }
+                            ]
+                        }
+                    }
+                except Exception as e:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "isError": True,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"Tool execution failed: {str(e)}"
+                                }
+                            ]
+                        }
+                    }
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+
+            else:
+                if msg_id is not None:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {
+                            "code": -32601,
+                            "message": f"Method not found: {method}"
+                        }
+                    }
+                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.flush()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _cleanup()
 
 
 if __name__ == "__main__":
