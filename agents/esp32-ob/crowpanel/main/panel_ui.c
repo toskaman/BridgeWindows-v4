@@ -1,4 +1,5 @@
 #include "panel_ui.h"
+#include "ob_fonts.h"
 #include "wifi_link.h"
 
 #include <stdbool.h>
@@ -17,16 +18,19 @@
 #define PANEL_HEIGHT     480
 #define PANEL_MAX_TILES  8
 #define PANEL_ID_MAX     24
-#define PANEL_LABEL_MAX  24
-#define PANEL_STATE_MAX  16
+#define PANEL_LABEL_MAX  36
+#define PANEL_STATE_MAX  20
 #define PANEL_TITLE_MAX  48
 #define PANEL_STATUS_MAX 64
 #define PANEL_EVT_CAP    32
 #define JSON_MAX_DEPTH   16
-#define PANEL_MAX_DEVICES 12
-#define PANEL_DEV_NAME_MAX 24
-#define PANEL_DEV_KIND_MAX 12
-#define PANEL_DEV_DETAIL_MAX 40
+#define PANEL_MAX_DEVICES 24
+#define PANEL_DEV_NAME_MAX 36
+#define PANEL_DEV_KIND_MAX 40
+#define PANEL_DEV_DETAIL_MAX 48
+#define PANEL_DEV_META_MAX 24
+#define PANEL_KIND_MAX 16
+#define PANEL_META_MAX 20
 #define PANEL_CF_TITLE_MAX 40
 #define PANEL_CF_TEXT_MAX 160
 #define PANEL_DECISION_MAX 11
@@ -87,10 +91,17 @@
 #define COL_LINK_OK      0x34D399
 #define COL_LINK_ERR     0xF87171
 
+typedef enum { TC_OFF = 0, TC_ON, TC_BUSY, TC_ERROR, TC_UNKNOWN, TC_INFO } tile_class_t;
+
 typedef struct {
     char id[PANEL_ID_MAX + 1];
     char label[PANEL_LABEL_MAX + 1];
     char state[PANEL_STATE_MAX + 1];
+    char kind[PANEL_KIND_MAX + 1];
+    char meta[PANEL_META_MAX + 1];
+    int8_t state_class; /* -1 = auto (classify from state text) */
+    bool has_class;
+    bool controllable;
 } tile_model_t;
 
 typedef struct {
@@ -107,6 +118,10 @@ typedef struct {
     char kind[PANEL_DEV_KIND_MAX + 1];
     char state[12];
     char detail[PANEL_DEV_DETAIL_MAX + 1];
+    char meta[PANEL_DEV_META_MAX + 1];
+    int8_t state_class; /* -1 = auto (classify from token/text) */
+    bool has_class;
+    bool controllable;
 } device_model_t;
 
 static SemaphoreHandle_t s_lvgl_mux = NULL;
@@ -126,6 +141,15 @@ static lv_obj_t *s_tile_states[PANEL_MAX_TILES];
 static lv_obj_t *s_tile_rails[PANEL_MAX_TILES];
 static lv_obj_t *s_tile_icons[PANEL_MAX_TILES];
 static lv_obj_t *s_tile_shapes[PANEL_MAX_TILES];
+static lv_obj_t *s_tile_kinds[PANEL_MAX_TILES];
+static lv_obj_t *s_tile_metas[PANEL_MAX_TILES];
+static lv_obj_t *s_tile_pills[PANEL_MAX_TILES];
+static lv_obj_t *s_sync_lbl = NULL;
+static lv_obj_t *s_tab_tiles_lbl = NULL;
+static lv_obj_t *s_tab_dev_lbl = NULL;
+static lv_obj_t *s_tab_tiles_btn = NULL;
+static lv_obj_t *s_tab_dev_btn = NULL;
+static uint32_t s_last_sync_s = 0;
 
 static tile_model_t s_tiles[PANEL_MAX_TILES];
 static int s_tile_count = 0;
@@ -533,8 +557,7 @@ static void evt_push(const char *id) {
 /* ---------- LVGL helpers (caller must hold s_lvgl_mux) ---------- */
 
 /* ---------- State classes + geometric glyphs (Neon redesign) ---------- */
-typedef enum { TC_OFF = 0, TC_ON, TC_BUSY, TC_ERROR } tile_class_t;
-typedef enum { GL_GENERIC = 0, GL_LIGHT, GL_TV, GL_PLUG, GL_PHONE, GL_VACUUM, GL_THERMOSTAT, GL_ROUTER } glyph_type_t;
+typedef enum { GL_GENERIC = 0, GL_LIGHT, GL_TV, GL_PLUG, GL_PHONE, GL_VACUUM, GL_THERMOSTAT, GL_ROUTER, GL_SENSOR, GL_SWITCH } glyph_type_t;
 
 static bool contains_ci(const char *haystack, const char *needle) {
     if (!haystack || !needle || !*needle) {
@@ -560,20 +583,109 @@ static bool contains_ci(const char *haystack, const char *needle) {
     return false;
 }
 
+static bool eq_ci(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 static tile_class_t classify_state(const char *state) {
     if (!state || !*state) {
-        return TC_OFF;
+        return TC_UNKNOWN;
     }
-    if (contains_ci(state, "ERREUR") || contains_ci(state, "error")) {
+    if (contains_ci(state, "ERREUR") || contains_ci(state, "error") || contains_ci(state, "INJOIGNABLE")) {
         return TC_ERROR;
     }
     if (contains_ci(state, "EN COURS") || contains_ci(state, "busy") || contains_ci(state, "pending")) {
         return TC_BUSY;
     }
-    if (contains_ci(state, "ÉTEINT") || contains_ci(state, "offline") || contains_ci(state, "off")) {
+    if (contains_ci(state, "INCONNU") || eq_ci(state, "unknown")) {
+        return TC_UNKNOWN;
+    }
+    if (contains_ci(state, "ALLUMÉ") || contains_ci(state, "EN LECTURE") || contains_ci(state, "OUVERT") ||
+        contains_ci(state, "DÉVERROUILLÉ") || eq_ci(state, "on") || eq_ci(state, "online") ||
+        eq_ci(state, "playing") || eq_ci(state, "open") || eq_ci(state, "unlocked")) {
+        return TC_ON;
+    }
+    if (contains_ci(state, "ÉTEINT") || contains_ci(state, "EN VEILLE") || contains_ci(state, "FERMÉ") ||
+        contains_ci(state, "VERROUILLÉ") || contains_ci(state, "HORS LIGNE") ||
+        eq_ci(state, "off") || eq_ci(state, "offline") || eq_ci(state, "closed") || eq_ci(state, "locked")) {
         return TC_OFF;
     }
-    return TC_ON;
+    if (contains_ci(state, "EN LIGNE") || contains_ci(state, "EN PAUSE") || eq_ci(state, "info") ||
+        contains_ci(state, "°") || strchr(state, '%') || contains_ci(state, "ppm")) {
+        return TC_INFO;
+    }
+    /* Unrecognized non-empty text: numeric sensor values are INFO, words are UNKNOWN. */
+    for (const char *p = state; *p; p++) {
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (unsigned char)*p >= 0x80) {
+            return TC_UNKNOWN;
+        }
+    }
+    return TC_INFO;
+}
+
+static int parse_state_class(const char *s) {
+    if (!s) {
+        return -1;
+    }
+    if (eq_ci(s, "on")) return TC_ON;
+    if (eq_ci(s, "off")) return TC_OFF;
+    if (eq_ci(s, "busy")) return TC_BUSY;
+    if (eq_ci(s, "error")) return TC_ERROR;
+    if (eq_ci(s, "unknown")) return TC_UNKNOWN;
+    if (eq_ci(s, "info")) return TC_INFO;
+    return -1;
+}
+
+static tile_class_t device_token_class(const char *token) {
+    if (!token || !*token) {
+        return TC_UNKNOWN;
+    }
+    if (eq_ci(token, "online")) {
+        return TC_INFO;
+    }
+    if (eq_ci(token, "offline")) {
+        return TC_OFF;
+    }
+    int c = parse_state_class(token);
+    return c >= 0 ? (tile_class_t)c : classify_state(token);
+}
+
+static void touch_sync(void) {
+    s_last_sync_s = (uint32_t)(esp_timer_get_time() / 1000000);
+}
+
+static void sync_timer_cb(lv_timer_t *t) {
+    (void)t;
+    if (!s_sync_lbl) {
+        return;
+    }
+    uint32_t now_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    uint32_t age = (s_last_sync_s && now_s >= s_last_sync_s) ? (now_s - s_last_sync_s) : 0;
+    char buf[32];
+    if (!s_last_sync_s) {
+        snprintf(buf, sizeof(buf), "MàJ --");
+    } else if (age < 60) {
+        snprintf(buf, sizeof(buf), "MàJ %u s", (unsigned)age);
+    } else if (age < 3600) {
+        snprintf(buf, sizeof(buf), "MàJ %u min", (unsigned)(age / 60));
+    } else {
+        snprintf(buf, sizeof(buf), "Obsolète");
+    }
+    lv_label_set_text(s_sync_lbl, buf);
+    lv_obj_set_style_text_color(s_sync_lbl,
+                                lv_color_hex(age > 30 ? COL_WARNING : COL_TEXT_MUTED), LV_PART_MAIN);
 }
 
 static glyph_type_t glyph_for_text(const char *text) {
@@ -599,11 +711,50 @@ static glyph_type_t glyph_for_text(const char *text) {
     if (contains_ci(text, "prise") || contains_ci(text, "plug") || contains_ci(text, "chargeur")) {
         return GL_PLUG;
     }
-    if (contains_ci(text, "lampe") || contains_ci(text, "light") || contains_ci(text, "éclair") ||
+    if (contains_ci(text, "capteur") || contains_ci(text, "sensor") || contains_ci(text, "airgradient")) {
+        return GL_SENSOR;
+    }
+    if (contains_ci(text, "interrupteur") || contains_ci(text, "switch")) {
+        return GL_SWITCH;
+    }
+    if (contains_ci(text, "lampe") || contains_ci(text, "lumière") || contains_ci(text, "lumiere") ||
+        contains_ci(text, "light") || contains_ci(text, "éclair") ||
         contains_ci(text, "eclair") || contains_ci(text, "plafonnier") || contains_ci(text, "ampoule")) {
         return GL_LIGHT;
     }
+    if (contains_ci(text, "webos")) {
+        return GL_TV;
+    }
+    if (contains_ci(text, "freebox")) {
+        return GL_ROUTER;
+    }
     return GL_GENERIC;
+}
+
+static glyph_type_t glyph_for_kind(const char *kind) {
+    if (!kind || !*kind) {
+        return GL_GENERIC;
+    }
+    if (contains_ci(kind, "lumière") || contains_ci(kind, "lumiere")) return GL_LIGHT;
+    if (contains_ci(kind, "interrupteur")) return GL_SWITCH;
+    if (contains_ci(kind, "prise")) return GL_PLUG;
+    if (contains_ci(kind, "capteur")) return GL_SENSOR;
+    if (contains_ci(kind, "téléphone") || contains_ci(kind, "telephone")) return GL_PHONE;
+    if (contains_ci(kind, "aspirateur")) return GL_VACUUM;
+    if (contains_ci(kind, "thermostat")) return GL_THERMOSTAT;
+    if (contains_ci(kind, "routeur")) return GL_ROUTER;
+    if (contains_ci(kind, "tv") || contains_ci(kind, "média") || contains_ci(kind, "media")) return GL_TV;
+    return GL_GENERIC;
+}
+
+static glyph_type_t glyph_for_tile(const tile_model_t *t) {
+    glyph_type_t g = glyph_for_kind(t->kind);
+    return g != GL_GENERIC ? g : glyph_for_text(t->label);
+}
+
+static glyph_type_t glyph_for_device(const device_model_t *d) {
+    glyph_type_t g = glyph_for_kind(d->kind);
+    return g != GL_GENERIC ? g : glyph_for_text(d->name);
 }
 
 static lv_obj_t *glyph_rect(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
@@ -659,6 +810,16 @@ static void build_glyph(lv_obj_t *wrapper, glyph_type_t type, uint32_t color, bo
             glyph_rect(wrapper, 14, 7, 4, 12, 2, true, color, false);
             glyph_rect(wrapper, 12, 17, 8, 8, 4, true, color, false);
             break;
+        case GL_SENSOR:
+            glyph_rect(wrapper, 6, 14, 4, 14, 2, true, color, false);
+            glyph_rect(wrapper, 14, 8, 4, 20, 2, true, color, false);
+            glyph_rect(wrapper, 22, 4, 4, 24, 2, true, color, false);
+            glyph_rect(wrapper, 4, 28, 24, 3, 1, true, color, false);
+            break;
+        case GL_SWITCH:
+            glyph_rect(wrapper, 2, 9, 28, 14, 7, false, color, filled);
+            glyph_rect(wrapper, 5, 12, 8, 8, 4, true, color, false);
+            break;
         case GL_ROUTER:
             glyph_rect(wrapper, 3, 18, 26, 10, 3, false, color, filled);
             glyph_rect(wrapper, 8, 6, 2, 12, 1, true, color, false);
@@ -693,88 +854,147 @@ static void start_busy_pulse(lv_obj_t *obj) {
     lv_anim_start(&a);
 }
 
+static tile_class_t tile_effective_class(int idx) {
+    const tile_model_t *t = &s_tiles[idx];
+    if (t->has_class && t->state_class >= 0) {
+        return (tile_class_t)t->state_class;
+    }
+    return classify_state(t->state);
+}
+
 static void apply_tile_style_locked(int idx) {
-    tile_class_t cls = classify_state(s_tiles[idx].state);
+    tile_class_t cls = tile_effective_class(idx);
+    bool controllable = s_tiles[idx].controllable;
     lv_obj_t *btn = s_tile_btns[idx];
     lv_obj_t *lbl_state = s_tile_states[idx];
+    lv_obj_t *pill = s_tile_pills[idx];
     lv_obj_t *rail = s_tile_rails[idx];
     lv_obj_t *shape = s_tile_shapes[idx];
-    uint32_t bg, border, state_col, name_col, rail_col, icon_col;
+    uint32_t bg, border, pill_bg, pill_text, name_col, rail_col, icon_col;
+    int32_t border_w = 1;
     switch (cls) {
         case TC_ON:
-            bg = COL_TILE_ON; border = COL_ACCENT_SOFT; state_col = COL_ACCENT;
+            bg = COL_TILE_ON; border = COL_ACCENT_SOFT; border_w = 2;
+            pill_bg = COL_PILL_ACCENT_BG; pill_text = COL_ACCENT;
             name_col = COL_TEXT_PRIMARY; rail_col = COL_ACCENT; icon_col = COL_ACCENT;
             break;
         case TC_BUSY:
-            bg = COL_PANEL_RAISED; border = COL_WARNING; state_col = COL_WARNING;
+            bg = COL_PANEL_RAISED; border = COL_WARNING; border_w = 2;
+            pill_bg = COL_PILL_WARN_BG; pill_text = COL_WARNING;
             name_col = COL_TEXT_PRIMARY; rail_col = COL_WARNING; icon_col = COL_WARNING;
             break;
         case TC_ERROR:
-            bg = COL_PILL_ERR_BG; border = COL_ERROR; state_col = COL_ERROR;
+            bg = COL_PILL_ERR_BG; border = COL_ERROR; border_w = 2;
+            pill_bg = COL_PANEL; pill_text = COL_ERROR;
             name_col = COL_TEXT_PRIMARY; rail_col = COL_ERROR; icon_col = COL_ERROR;
             break;
-        default:
-            bg = COL_TILE_NEUTRAL_BG; border = COL_BORDER; state_col = COL_TEXT_MUTED;
+        case TC_UNKNOWN:
+            bg = COL_TILE_NEUTRAL_BG; border = COL_BORDER;
+            pill_bg = COL_PANEL_RAISED; pill_text = COL_TEXT_SECONDARY;
             name_col = COL_TEXT_SECONDARY; rail_col = COL_BORDER; icon_col = COL_TEXT_MUTED;
             break;
+        case TC_INFO:
+            bg = COL_TILE_NEUTRAL_BG; border = COL_BORDER;
+            pill_bg = COL_PILL_ACCENT_BG; pill_text = COL_TEXT_PRIMARY;
+            name_col = COL_TEXT_PRIMARY; rail_col = COL_BORDER_STRONG; icon_col = COL_TEXT_SECONDARY;
+            break;
+        default: /* TC_OFF */
+            bg = COL_TILE_NEUTRAL_BG; border = COL_BORDER;
+            pill_bg = COL_PANEL_RAISED; pill_text = COL_TEXT_SECONDARY;
+            name_col = COL_TEXT_SECONDARY; rail_col = COL_BORDER_STRONG; icon_col = COL_TEXT_MUTED;
+            break;
+    }
+    if (!controllable) {
+        bg = 0x0F1622;
+        border = 0x1E293B;
+        border_w = 1;
     }
 
     lv_anim_delete(rail, NULL);
     lv_anim_delete(shape, NULL);
 
     lv_obj_set_style_bg_color(btn, lv_color_hex(bg), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_border_width(btn, cls == TC_OFF ? 1 : 2, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_width(btn, border_w, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_border_color(btn, lv_color_hex(border), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(cls == TC_ON ? COL_TILE_ON_PRESS : COL_PANEL_RAISED),
-                              LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(btn, lv_color_hex(COL_ACCENT), LV_PART_MAIN | LV_STATE_PRESSED);
+    if (controllable) {
+        lv_obj_set_style_bg_color(btn, lv_color_hex(cls == TC_ON ? COL_TILE_ON_PRESS : COL_PANEL_RAISED),
+                                  LV_PART_MAIN | LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(btn, lv_color_hex(COL_ACCENT), LV_PART_MAIN | LV_STATE_PRESSED);
+    } else {
+        lv_obj_set_style_bg_color(btn, lv_color_hex(bg), LV_PART_MAIN | LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(btn, lv_color_hex(border), LV_PART_MAIN | LV_STATE_PRESSED);
+    }
     lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_shadow_spread(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_shadow_ofs_y(btn, cls == TC_ON ? 2 : 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_shadow_ofs_y(btn, (cls == TC_ON && controllable) ? 2 : 0, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_shadow_color(btn, lv_color_hex(COL_SHADOW), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_shadow_opa(btn, cls == TC_ON ? 160 : 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_color(lbl_state, lv_color_hex(state_col), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_shadow_opa(btn, (cls == TC_ON && controllable) ? 160 : 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_color(lbl_state, lv_color_hex(pill_text), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(lbl_state,
+                               strlen(s_tiles[idx].state) <= 9 ? &ob_font_montserrat_fr_20 : &ob_font_montserrat_fr_16,
+                               LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(s_tile_lbls[idx], lv_color_hex(name_col), LV_PART_MAIN | LV_STATE_DEFAULT);
+    if (pill) {
+        lv_obj_set_style_bg_color(pill, lv_color_hex(pill_bg), LV_PART_MAIN);
+        lv_obj_set_style_border_width(pill, controllable ? 0 : 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(pill, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    }
 
     if (rail) {
+        if (controllable) {
+            lv_obj_clear_flag(rail, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(rail, LV_OBJ_FLAG_HIDDEN);
+        }
         lv_obj_set_style_bg_color(rail, lv_color_hex(rail_col), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, LV_PART_MAIN);
     }
     if (shape) {
         lv_obj_set_style_shadow_width(shape, 0, LV_PART_MAIN);
         lv_obj_set_style_bg_opa(shape, LV_OPA_COVER, LV_PART_MAIN);
-        if (cls == TC_ON) {
-            lv_obj_set_pos(shape, 152, 22);
-            lv_obj_set_size(shape, 14, 14);
-            lv_obj_set_style_radius(shape, 7, LV_PART_MAIN);
-            lv_obj_set_style_border_width(shape, 0, LV_PART_MAIN);
-            lv_obj_set_style_bg_color(shape, lv_color_hex(COL_ACCENT), LV_PART_MAIN);
-        } else if (cls == TC_BUSY) {
-            lv_obj_set_pos(shape, 152, 26);
-            lv_obj_set_size(shape, 14, 6);
-            lv_obj_set_style_radius(shape, 3, LV_PART_MAIN);
-            lv_obj_set_style_border_width(shape, 0, LV_PART_MAIN);
-            lv_obj_set_style_bg_color(shape, lv_color_hex(COL_WARNING), LV_PART_MAIN);
-        } else if (cls == TC_ERROR) {
-            lv_obj_set_pos(shape, 152, 22);
-            lv_obj_set_size(shape, 14, 14);
-            lv_obj_set_style_radius(shape, 2, LV_PART_MAIN);
-            lv_obj_set_style_border_width(shape, 0, LV_PART_MAIN);
-            lv_obj_set_style_bg_color(shape, lv_color_hex(COL_ERROR), LV_PART_MAIN);
+        if (!controllable || cls == TC_INFO) {
+            lv_obj_add_flag(shape, LV_OBJ_FLAG_HIDDEN);
         } else {
-            lv_obj_set_pos(shape, 152, 22);
-            lv_obj_set_size(shape, 14, 14);
-            lv_obj_set_style_radius(shape, 7, LV_PART_MAIN);
-            lv_obj_set_style_border_width(shape, 2, LV_PART_MAIN);
-            lv_obj_set_style_border_color(shape, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(shape, LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_clear_flag(shape, LV_OBJ_FLAG_HIDDEN);
+            if (cls == TC_ON) {
+                lv_obj_set_pos(shape, 152, 18);
+                lv_obj_set_size(shape, 14, 14);
+                lv_obj_set_style_radius(shape, 7, LV_PART_MAIN);
+                lv_obj_set_style_border_width(shape, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_color(shape, lv_color_hex(COL_ACCENT), LV_PART_MAIN);
+            } else if (cls == TC_BUSY) {
+                lv_obj_set_pos(shape, 152, 22);
+                lv_obj_set_size(shape, 14, 6);
+                lv_obj_set_style_radius(shape, 3, LV_PART_MAIN);
+                lv_obj_set_style_border_width(shape, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_color(shape, lv_color_hex(COL_WARNING), LV_PART_MAIN);
+            } else if (cls == TC_ERROR) {
+                lv_obj_set_pos(shape, 152, 18);
+                lv_obj_set_size(shape, 14, 14);
+                lv_obj_set_style_radius(shape, 2, LV_PART_MAIN);
+                lv_obj_set_style_border_width(shape, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_color(shape, lv_color_hex(COL_ERROR), LV_PART_MAIN);
+            } else if (cls == TC_UNKNOWN) {
+                lv_obj_set_pos(shape, 152, 23);
+                lv_obj_set_size(shape, 14, 3);
+                lv_obj_set_style_radius(shape, 1, LV_PART_MAIN);
+                lv_obj_set_style_border_width(shape, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_color(shape, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
+            } else {
+                lv_obj_set_pos(shape, 152, 18);
+                lv_obj_set_size(shape, 14, 14);
+                lv_obj_set_style_radius(shape, 7, LV_PART_MAIN);
+                lv_obj_set_style_border_width(shape, 2, LV_PART_MAIN);
+                lv_obj_set_style_border_color(shape, lv_color_hex(COL_TEXT_SECONDARY), LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(shape, LV_OPA_TRANSP, LV_PART_MAIN);
+            }
         }
     }
-    if (cls == TC_BUSY) {
+    if (cls == TC_BUSY && controllable) {
         start_busy_pulse(rail);
         start_busy_pulse(shape);
     }
-    build_glyph(s_tile_icons[idx], glyph_for_text(s_tiles[idx].label), icon_col, cls == TC_ON);
+    build_glyph(s_tile_icons[idx], glyph_for_tile(&s_tiles[idx]), icon_col, cls == TC_ON);
 }
 
 static void tile_click_cb(lv_event_t *e) {
@@ -803,22 +1023,153 @@ static void apply_view_locked(void) {
         lv_obj_add_flag(s_dev_list, LV_OBJ_FLAG_HIDDEN);
     }
     lv_label_set_text(s_title_lbl, dev ? s_dev_title : s_tiles_title);
-    lv_label_set_text(s_view_btn_lbl, dev ? "Tuiles" : "Appareils");
+    if (s_tab_tiles_btn) {
+        lv_obj_set_style_bg_color(s_tab_tiles_btn, lv_color_hex(dev ? COL_PANEL : COL_ACCENT_SOFT), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(s_tab_tiles_btn, dev ? LV_OPA_TRANSP : LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(s_tab_tiles_btn, dev ? 0 : 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(s_tab_tiles_btn, lv_color_hex(COL_ACCENT), LV_PART_MAIN);
+    }
+    if (s_tab_dev_btn) {
+        lv_obj_set_style_bg_color(s_tab_dev_btn, lv_color_hex(dev ? COL_ACCENT_SOFT : COL_PANEL), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(s_tab_dev_btn, dev ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
+        lv_obj_set_style_border_width(s_tab_dev_btn, dev ? 1 : 0, LV_PART_MAIN);
+        lv_obj_set_style_border_color(s_tab_dev_btn, lv_color_hex(COL_ACCENT), LV_PART_MAIN);
+    }
+    if (s_tab_tiles_lbl) {
+        char buf[40];
+        snprintf(buf, sizeof(buf), "Tuiles (%d)", s_tile_count);
+        lv_label_set_text(s_tab_tiles_lbl, buf);
+        lv_obj_set_style_text_color(s_tab_tiles_lbl,
+                                    lv_color_hex(dev ? COL_TEXT_SECONDARY : COL_TEXT_PRIMARY), LV_PART_MAIN);
+    }
+    if (s_tab_dev_lbl) {
+        char buf[40];
+        snprintf(buf, sizeof(buf), "Appareils (%d)", s_dev_count);
+        lv_label_set_text(s_tab_dev_lbl, buf);
+        lv_obj_set_style_text_color(s_tab_dev_lbl,
+                                    lv_color_hex(dev ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY), LV_PART_MAIN);
+    }
 }
 
 static void view_btn_cb(lv_event_t *e) {
-    (void)e;
-    s_view = (s_view == 1) ? 0 : 1;
+    int v = (int)(uintptr_t)lv_event_get_user_data(e);
+    s_view = (v == 1) ? 1 : 0;
     apply_view_locked();
 }
 
-static uint32_t device_state_color(const char *state) {
-    switch (classify_state(state)) {
-        case TC_ON:    return COL_SUCCESS;
-        case TC_BUSY:  return COL_WARNING;
-        case TC_ERROR: return COL_ERROR;
-        default:       return COL_TEXT_MUTED;
+static uint32_t class_color(tile_class_t cls) {
+    switch (cls) {
+        case TC_ON:      return COL_ACCENT;
+        case TC_BUSY:    return COL_WARNING;
+        case TC_ERROR:   return COL_ERROR;
+        case TC_UNKNOWN: return COL_TEXT_MUTED;
+        case TC_INFO:    return COL_TEXT_PRIMARY;
+        default:         return COL_TEXT_SECONDARY;
     }
+}
+
+static tile_class_t device_effective_class(const device_model_t *d) {
+    if (d->has_class && d->state_class >= 0) {
+        return (tile_class_t)d->state_class;
+    }
+    return device_token_class(d->state);
+}
+
+static uint32_t device_state_color(const char *state) {
+    return class_color(device_token_class(state));
+}
+
+static void apply_device_row_locked(int idx) {
+    const device_model_t *d = &s_devices[idx];
+    tile_class_t cls = device_effective_class(d);
+    bool controllable = d->controllable;
+    uint32_t col = class_color(cls);
+    uint32_t pill_bg = COL_PANEL_RAISED;
+    if (cls == TC_ON || cls == TC_INFO) {
+        pill_bg = COL_PILL_ACCENT_BG;
+    } else if (cls == TC_BUSY) {
+        pill_bg = COL_PILL_WARN_BG;
+    } else if (cls == TC_ERROR) {
+        pill_bg = COL_PILL_ERR_BG;
+    }
+    lv_obj_t *row = s_dev_rows[idx];
+    if (row) {
+        lv_obj_set_style_bg_color(row, lv_color_hex(controllable ? COL_PANEL : 0x0F1622), LV_PART_MAIN);
+        lv_obj_set_style_border_color(row, lv_color_hex(controllable ? COL_BORDER : 0x1E293B), LV_PART_MAIN);
+        if (controllable) {
+            lv_obj_set_style_border_color(row, lv_color_hex(COL_ACCENT), LV_PART_MAIN | LV_STATE_PRESSED);
+        } else {
+            lv_obj_set_style_border_color(row, lv_color_hex(0x1E293B), LV_PART_MAIN | LV_STATE_PRESSED);
+        }
+    }
+    if (s_dev_rails[idx]) {
+        if (controllable) {
+            lv_obj_clear_flag(s_dev_rails[idx], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_dev_rails[idx], LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_set_style_bg_color(s_dev_rails[idx], lv_color_hex(col), LV_PART_MAIN);
+    }
+    if (s_dev_dots[idx]) {
+        lv_obj_add_flag(s_dev_dots[idx], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_dev_names[idx]) {
+        uint32_t nc = (cls == TC_OFF || cls == TC_UNKNOWN) ? COL_TEXT_SECONDARY : COL_TEXT_PRIMARY;
+        lv_obj_set_style_text_color(s_dev_names[idx], lv_color_hex(nc), LV_PART_MAIN);
+    }
+    if (s_dev_pills[idx]) {
+        lv_obj_set_style_bg_color(s_dev_pills[idx], lv_color_hex(pill_bg), LV_PART_MAIN);
+    }
+    if (s_dev_pill_dots[idx]) {
+        lv_obj_t *pdot = s_dev_pill_dots[idx];
+        lv_obj_set_style_shadow_width(pdot, 0, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(pdot, lv_color_hex(col), LV_PART_MAIN);
+        if (cls == TC_INFO) {
+            lv_obj_add_flag(pdot, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_clear_flag(pdot, LV_OBJ_FLAG_HIDDEN);
+            if (cls == TC_BUSY) {
+                lv_obj_set_pos(pdot, 14, 19);
+                lv_obj_set_size(pdot, 12, 6);
+                lv_obj_set_style_radius(pdot, 3, LV_PART_MAIN);
+                lv_obj_set_style_border_width(pdot, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(pdot, LV_OPA_COVER, LV_PART_MAIN);
+            } else if (cls == TC_UNKNOWN) {
+                lv_obj_set_pos(pdot, 14, 20);
+                lv_obj_set_size(pdot, 12, 3);
+                lv_obj_set_style_radius(pdot, 1, LV_PART_MAIN);
+                lv_obj_set_style_border_width(pdot, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(pdot, LV_OPA_COVER, LV_PART_MAIN);
+            } else if (cls == TC_ERROR) {
+                lv_obj_set_pos(pdot, 14, 16);
+                lv_obj_set_size(pdot, 12, 12);
+                lv_obj_set_style_radius(pdot, 2, LV_PART_MAIN);
+                lv_obj_set_style_border_width(pdot, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(pdot, LV_OPA_COVER, LV_PART_MAIN);
+            } else if (cls == TC_OFF) {
+                lv_obj_set_pos(pdot, 14, 16);
+                lv_obj_set_size(pdot, 12, 12);
+                lv_obj_set_style_radius(pdot, 6, LV_PART_MAIN);
+                lv_obj_set_style_border_width(pdot, 2, LV_PART_MAIN);
+                lv_obj_set_style_border_color(pdot, lv_color_hex(col), LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(pdot, LV_OPA_TRANSP, LV_PART_MAIN);
+            } else {
+                lv_obj_set_pos(pdot, 14, 16);
+                lv_obj_set_size(pdot, 12, 12);
+                lv_obj_set_style_radius(pdot, 6, LV_PART_MAIN);
+                lv_obj_set_style_border_width(pdot, 0, LV_PART_MAIN);
+                lv_obj_set_style_bg_opa(pdot, LV_OPA_COVER, LV_PART_MAIN);
+            }
+        }
+    }
+    if (s_dev_details[idx]) {
+        lv_obj_set_style_text_color(s_dev_details[idx], lv_color_hex(col), LV_PART_MAIN);
+        lv_obj_set_style_text_font(s_dev_details[idx],
+                                   strlen(d->detail) <= 13 ? &ob_font_montserrat_fr_20 : &ob_font_montserrat_fr_16,
+                                   LV_PART_MAIN);
+    }
+    build_glyph(s_dev_icons[idx], glyph_for_device(d),
+                cls == TC_INFO ? COL_TEXT_SECONDARY : col, cls == TC_ON);
 }
 
 static void device_row_cb(lv_event_t *e) {
@@ -892,7 +1243,7 @@ static lv_obj_t *make_dialog_button(lv_obj_t *parent, const char *text, uint32_t
     lv_obj_set_style_bg_opa(b, LV_OPA_70, LV_PART_MAIN | LV_STATE_PRESSED);
     lv_obj_set_style_border_width(b, border_width, LV_PART_MAIN);
     lv_obj_set_style_border_color(b, lv_color_hex(border_color), LV_PART_MAIN);
-    lv_obj_t *l = make_label(b, &lv_font_montserrat_20, text_color);
+    lv_obj_t *l = make_label(b, &ob_font_montserrat_fr_20, text_color);
     lv_label_set_text(l, text);
     lv_obj_center(l);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
@@ -901,19 +1252,7 @@ static lv_obj_t *make_dialog_button(lv_obj_t *parent, const char *text, uint32_t
 }
 
 static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
-    /* Top-bar view toggle */
-    lv_obj_t *vb = lv_button_create(top_bar);
-    lv_obj_set_size(vb, 120, 40);
-    lv_obj_align(vb, LV_ALIGN_LEFT_MID, 360, 0);
-    lv_obj_set_style_radius(vb, 10, LV_PART_MAIN);
-    lv_obj_set_style_shadow_width(vb, 0, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(vb, lv_color_hex(COL_BORDER_BAR), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(vb, LV_OPA_COVER, LV_PART_MAIN);
-    s_view_btn_lbl = make_label(vb, &lv_font_montserrat_20, COL_TEXT_PRIMARY);
-    lv_label_set_text(s_view_btn_lbl, "Appareils");
-    lv_obj_center(s_view_btn_lbl);
-    lv_obj_add_event_cb(vb, view_btn_cb, LV_EVENT_CLICKED, NULL);
-    flat_button(vb);
+    (void)top_bar; /* view tabs are created in panel_ui_create (v2) */
 
     /* Devices list (hidden until the devices view is selected) */
     s_dev_list = lv_obj_create(scr);
@@ -922,12 +1261,15 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
     lv_obj_set_style_radius(s_dev_list, 0, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(s_dev_list, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(s_dev_list, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(s_dev_list, 8, LV_PART_MAIN);
-    lv_obj_set_style_pad_row(s_dev_list, 6, LV_PART_MAIN);
+    lv_obj_set_style_pad_left(s_dev_list, 16, LV_PART_MAIN);
+    lv_obj_set_style_pad_right(s_dev_list, 16, LV_PART_MAIN);
+    lv_obj_set_style_pad_top(s_dev_list, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_bottom(s_dev_list, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(s_dev_list, 8, LV_PART_MAIN);
     lv_obj_set_flex_flow(s_dev_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(s_dev_list, LV_DIR_VER);
 
-    s_dev_empty = make_label(s_dev_list, &lv_font_montserrat_28, COL_TEXT_MUTED);
+    s_dev_empty = make_label(s_dev_list, &ob_font_montserrat_fr_28, COL_TEXT_MUTED);
     lv_label_set_text(s_dev_empty, "Aucun appareil");
 
     for (int i = 0; i < PANEL_MAX_DEVICES; i++) {
@@ -947,8 +1289,8 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
         lv_obj_t *rail = lv_obj_create(row);
         lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_pos(rail, 0, 8);
-        lv_obj_set_size(rail, 5, DEV_ROW_H - 16);
-        lv_obj_set_style_radius(rail, 3, LV_PART_MAIN);
+        lv_obj_set_size(rail, 4, DEV_ROW_H - 16);
+        lv_obj_set_style_radius(rail, 2, LV_PART_MAIN);
         lv_obj_set_style_border_width(rail, 0, LV_PART_MAIN);
         lv_obj_set_style_shadow_width(rail, 0, LV_PART_MAIN);
         lv_obj_set_style_pad_all(rail, 0, LV_PART_MAIN);
@@ -959,7 +1301,7 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
         /* Geometric glyph, vertically centered */
         lv_obj_t *iconw = lv_obj_create(row);
         lv_obj_remove_flag(iconw, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(iconw, 16, (DEV_ROW_H - 32) / 2);
+        lv_obj_set_pos(iconw, 18, 22);
         lv_obj_set_size(iconw, 32, 32);
         lv_obj_set_style_radius(iconw, 0, LV_PART_MAIN);
         lv_obj_set_style_border_width(iconw, 0, LV_PART_MAIN);
@@ -968,35 +1310,27 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
         lv_obj_set_style_bg_opa(iconw, LV_OPA_TRANSP, LV_PART_MAIN);
         s_dev_icons[i] = iconw;
 
-        /* State badge overlapping the glyph's top-right corner */
-        lv_obj_t *badge = lv_obj_create(row);
-        lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(badge, 40, 14);
-        lv_obj_set_size(badge, 12, 12);
-        lv_obj_set_style_radius(badge, 6, LV_PART_MAIN);
-        lv_obj_set_style_border_width(badge, 0, LV_PART_MAIN);
-        lv_obj_set_style_shadow_width(badge, 0, LV_PART_MAIN);
-        lv_obj_set_style_pad_all(badge, 0, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(badge, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, LV_PART_MAIN);
-        s_dev_dots[i] = badge;
+        /* No corner badge in v2: state lives in the right pill. */
+        s_dev_dots[i] = NULL;
 
-        lv_obj_t *name = make_label(row, &lv_font_montserrat_20, COL_TEXT_PRIMARY);
+        lv_obj_t *name = make_label(row, &ob_font_montserrat_fr_20, COL_TEXT_PRIMARY);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(name, 250);
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 60, 0);
+        lv_obj_set_width(name, 444);
+        lv_obj_set_height(name, 26);
+        lv_obj_set_pos(name, 64, 12);
 
-        lv_obj_t *kind = make_label(row, &lv_font_montserrat_20, COL_TEXT_MUTED);
+        lv_obj_t *kind = make_label(row, &ob_font_montserrat_fr_16, COL_TEXT_MUTED);
         lv_label_set_long_mode(kind, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(kind, 130);
-        lv_obj_align(kind, LV_ALIGN_LEFT_MID, 330, 0);
+        lv_obj_set_width(kind, 444);
+        lv_obj_set_height(kind, 20);
+        lv_obj_set_pos(kind, 64, 44);
 
         /* Right state pill: tinted capsule + dot + state word (detail text) */
         lv_obj_t *pill = lv_obj_create(row);
         lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_size(pill, 150, 32);
-        lv_obj_align(pill, LV_ALIGN_RIGHT_MID, -12, 0);
-        lv_obj_set_style_radius(pill, 16, LV_PART_MAIN);
+        lv_obj_set_pos(pill, 524, 16);
+        lv_obj_set_size(pill, 228, 44);
+        lv_obj_set_style_radius(pill, 12, LV_PART_MAIN);
         lv_obj_set_style_bg_color(pill, lv_color_hex(COL_PANEL_RAISED), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_width(pill, 0, LV_PART_MAIN);
@@ -1006,9 +1340,9 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
 
         lv_obj_t *pdot = lv_obj_create(pill);
         lv_obj_remove_flag(pdot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(pdot, 12, 11);
-        lv_obj_set_size(pdot, 10, 10);
-        lv_obj_set_style_radius(pdot, 5, LV_PART_MAIN);
+        lv_obj_set_pos(pdot, 14, 16);
+        lv_obj_set_size(pdot, 12, 12);
+        lv_obj_set_style_radius(pdot, 6, LV_PART_MAIN);
         lv_obj_set_style_bg_color(pdot, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(pdot, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_width(pdot, 0, LV_PART_MAIN);
@@ -1016,10 +1350,11 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
         lv_obj_set_style_pad_all(pdot, 0, LV_PART_MAIN);
         s_dev_pill_dots[i] = pdot;
 
-        lv_obj_t *detail = make_label(pill, &lv_font_montserrat_14, COL_TEXT_MUTED);
+        lv_obj_t *detail = make_label(pill, &ob_font_montserrat_fr_20, COL_TEXT_MUTED);
         lv_label_set_long_mode(detail, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(detail, 108);
-        lv_obj_align(detail, LV_ALIGN_LEFT_MID, 28, 0);
+        lv_obj_set_width(detail, 182);
+        lv_obj_set_height(detail, 24);
+        lv_obj_set_pos(detail, 34, 10);
         s_dev_pill_lbls[i] = detail;
 
         lv_obj_add_event_cb(row, device_row_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
@@ -1082,21 +1417,21 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
     lv_obj_set_style_shadow_width(badge, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(badge, 0, LV_PART_MAIN);
     s_cf_badge = badge;
-    s_cf_badge_lbl = make_label(badge, &lv_font_montserrat_28, 0xFFFFFF);
+    s_cf_badge_lbl = make_label(badge, &ob_font_montserrat_fr_28, 0xFFFFFF);
     lv_label_set_text(s_cf_badge_lbl, "?");
     lv_obj_center(s_cf_badge_lbl);
 
-    s_cf_title = make_label(card, &lv_font_montserrat_28, COL_TEXT_PRIMARY);
+    s_cf_title = make_label(card, &ob_font_montserrat_fr_28, COL_TEXT_PRIMARY);
     lv_label_set_long_mode(s_cf_title, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_cf_title, 488);
     lv_obj_align(s_cf_title, LV_ALIGN_TOP_LEFT, 84, 32);
 
-    s_cf_text = make_label(card, &lv_font_montserrat_20, COL_TEXT_SECONDARY);
+    s_cf_text = make_label(card, &ob_font_montserrat_fr_20, COL_TEXT_SECONDARY);
     lv_label_set_long_mode(s_cf_text, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_cf_text, 544);
     lv_obj_align(s_cf_text, LV_ALIGN_TOP_LEFT, 28, 92);
 
-    s_cf_count = make_label(card, &lv_font_montserrat_20, COL_TEXT_MUTED);
+    s_cf_count = make_label(card, &ob_font_montserrat_fr_20, COL_TEXT_MUTED);
     lv_obj_align(s_cf_count, LV_ALIGN_BOTTOM_LEFT, 28, -104);
 
     lv_obj_t *ok = make_dialog_button(card, "Autoriser", 0x059669, 0xFFFFFF, 0x059669, 0, confirm_approve_cb);
@@ -1135,6 +1470,7 @@ bool panel_ui_init(void) {
     }
 
     lv_obj_t *scr = lv_screen_active();
+    lv_obj_set_style_text_font(scr, &ob_font_montserrat_fr_14, LV_PART_MAIN);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG_SCREEN), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
@@ -1156,17 +1492,56 @@ bool panel_ui_init(void) {
     s_title_lbl = lv_label_create(top_bar);
     lv_label_set_text(s_title_lbl, "OpenBridge");
     lv_label_set_long_mode(s_title_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_title_lbl, 330);
-    lv_obj_set_style_text_font(s_title_lbl, &lv_font_montserrat_28, LV_PART_MAIN);
+    lv_obj_set_width(s_title_lbl, 220);
+    lv_obj_set_style_text_font(s_title_lbl, &ob_font_montserrat_fr_28, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_title_lbl, lv_color_hex(COL_TEXT_PRIMARY), LV_PART_MAIN);
-    lv_obj_align(s_title_lbl, LV_ALIGN_LEFT_MID, 20, 0);
+    lv_obj_set_pos(s_title_lbl, 16, 12);
+
+    /* Segmented view tabs with counts (v2) */
+    lv_obj_t *tabs = lv_obj_create(top_bar);
+    lv_obj_remove_flag(tabs, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(tabs, 248, 8);
+    lv_obj_set_size(tabs, 340, 40);
+    lv_obj_set_style_radius(tabs, 10, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(tabs, lv_color_hex(COL_BG_SCREEN), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(tabs, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(tabs, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(tabs, lv_color_hex(COL_BORDER), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(tabs, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(tabs, 0, LV_PART_MAIN);
+
+    s_tab_tiles_btn = lv_button_create(tabs);
+    lv_obj_remove_flag(s_tab_tiles_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(s_tab_tiles_btn, 3, 3);
+    lv_obj_set_size(s_tab_tiles_btn, 146, 34);
+    lv_obj_set_style_radius(s_tab_tiles_btn, 8, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(s_tab_tiles_btn, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_tab_tiles_btn, 0, LV_PART_MAIN);
+    flat_button(s_tab_tiles_btn);
+    lv_obj_add_event_cb(s_tab_tiles_btn, view_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)0);
+    s_tab_tiles_lbl = make_label(s_tab_tiles_btn, &ob_font_montserrat_fr_16, COL_TEXT_PRIMARY);
+    lv_label_set_text(s_tab_tiles_lbl, "Tuiles (0)");
+    lv_obj_center(s_tab_tiles_lbl);
+
+    s_tab_dev_btn = lv_button_create(tabs);
+    lv_obj_remove_flag(s_tab_dev_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(s_tab_dev_btn, 153, 3);
+    lv_obj_set_size(s_tab_dev_btn, 184, 34);
+    lv_obj_set_style_radius(s_tab_dev_btn, 8, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(s_tab_dev_btn, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_tab_dev_btn, 0, LV_PART_MAIN);
+    flat_button(s_tab_dev_btn);
+    lv_obj_add_event_cb(s_tab_dev_btn, view_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)1);
+    s_tab_dev_lbl = make_label(s_tab_dev_btn, &ob_font_montserrat_fr_16, COL_TEXT_SECONDARY);
+    lv_label_set_text(s_tab_dev_lbl, "Appareils (0)");
+    lv_obj_center(s_tab_dev_lbl);
 
     /* Link status pill: tinted capsule + 12 px dot + short French label. */
     lv_obj_t *pill = lv_obj_create(top_bar);
     lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(pill, 170, 30);
-    lv_obj_align(pill, LV_ALIGN_RIGHT_MID, -12, 0);
-    lv_obj_set_style_radius(pill, 15, LV_PART_MAIN);
+    lv_obj_set_size(pill, 172, 34);
+    lv_obj_set_pos(pill, 612, 11);
+    lv_obj_set_style_radius(pill, 17, LV_PART_MAIN);
     lv_obj_set_style_bg_color(pill, lv_color_hex(COL_PILL_WARN_BG), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(pill, 0, LV_PART_MAIN);
@@ -1176,9 +1551,9 @@ bool panel_ui_init(void) {
 
     lv_obj_t *link_dot = lv_obj_create(pill);
     lv_obj_remove_flag(link_dot, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_pos(link_dot, 12, 9);
-    lv_obj_set_size(link_dot, 12, 12);
-    lv_obj_set_style_radius(link_dot, 6, LV_PART_MAIN);
+    lv_obj_set_pos(link_dot, 12, 12);
+    lv_obj_set_size(link_dot, 10, 10);
+    lv_obj_set_style_radius(link_dot, 5, LV_PART_MAIN);
     lv_obj_set_style_bg_color(link_dot, lv_color_hex(COL_LINK_WAIT), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(link_dot, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(link_dot, 0, LV_PART_MAIN);
@@ -1189,9 +1564,9 @@ bool panel_ui_init(void) {
     s_link_lbl = lv_label_create(pill);
     lv_label_set_text(s_link_lbl, "Connexion…");
     lv_label_set_long_mode(s_link_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_link_lbl, 128);
+    lv_obj_set_width(s_link_lbl, 130);
     lv_obj_align(s_link_lbl, LV_ALIGN_LEFT_MID, 30, 0);
-    lv_obj_set_style_text_font(s_link_lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_link_lbl, &ob_font_montserrat_fr_16, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_link_lbl, lv_color_hex(COL_LINK_WAIT), LV_PART_MAIN);
 
     /* Link-loss card: centered panel with red rail, visible while disconnected. */
@@ -1223,7 +1598,7 @@ bool panel_ui_init(void) {
     lv_label_set_long_mode(s_notice_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_notice_lbl, 600);
     lv_obj_align(s_notice_lbl, LV_ALIGN_TOP_LEFT, 28, 18);
-    lv_obj_set_style_text_font(s_notice_lbl, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_notice_lbl, &ob_font_montserrat_fr_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_notice_lbl, lv_color_hex(COL_TEXT_PRIMARY), LV_PART_MAIN);
 
     s_notice_sub = lv_label_create(s_notice_card);
@@ -1231,7 +1606,7 @@ bool panel_ui_init(void) {
     lv_label_set_long_mode(s_notice_sub, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_notice_sub, 600);
     lv_obj_align(s_notice_sub, LV_ALIGN_TOP_LEFT, 28, 58);
-    lv_obj_set_style_text_font(s_notice_sub, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_notice_sub, &ob_font_montserrat_fr_14, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_notice_sub, lv_color_hex(COL_TEXT_SECONDARY), LV_PART_MAIN);
 
     /* 4x2 grid of tile buttons (hidden until panel.set_tiles is called) */
@@ -1259,8 +1634,8 @@ bool panel_ui_init(void) {
         lv_obj_t *rail = lv_obj_create(btn);
         lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_pos(rail, 0, 10);
-        lv_obj_set_size(rail, 5, TILE_H - 20);
-        lv_obj_set_style_radius(rail, 3, LV_PART_MAIN);
+        lv_obj_set_size(rail, 4, TILE_H - 20);
+        lv_obj_set_style_radius(rail, 2, LV_PART_MAIN);
         lv_obj_set_style_border_width(rail, 0, LV_PART_MAIN);
         lv_obj_set_style_shadow_width(rail, 0, LV_PART_MAIN);
         lv_obj_set_style_pad_all(rail, 0, LV_PART_MAIN);
@@ -1271,7 +1646,7 @@ bool panel_ui_init(void) {
         /* Top-left geometric glyph (rebuilt per state by apply_tile_style_locked) */
         lv_obj_t *iconw = lv_obj_create(btn);
         lv_obj_remove_flag(iconw, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(iconw, 14, 12);
+        lv_obj_set_pos(iconw, 12, 10);
         lv_obj_set_size(iconw, 32, 32);
         lv_obj_set_style_radius(iconw, 0, LV_PART_MAIN);
         lv_obj_set_style_border_width(iconw, 0, LV_PART_MAIN);
@@ -1283,7 +1658,7 @@ bool panel_ui_init(void) {
         /* Top-right state shape: filled dot / hollow ring / capsule / square */
         lv_obj_t *shape = lv_obj_create(btn);
         lv_obj_remove_flag(shape, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_pos(shape, TILE_W - 28, 22);
+        lv_obj_set_pos(shape, 152, 18);
         lv_obj_set_size(shape, 14, 14);
         lv_obj_set_style_radius(shape, 7, LV_PART_MAIN);
         lv_obj_set_style_border_width(shape, 2, LV_PART_MAIN);
@@ -1293,21 +1668,53 @@ bool panel_ui_init(void) {
         lv_obj_set_style_bg_opa(shape, LV_OPA_TRANSP, LV_PART_MAIN);
         s_tile_shapes[i] = shape;
 
+        lv_obj_t *lbl_kind = lv_label_create(btn);
+        lv_label_set_text(lbl_kind, "");
+        lv_label_set_long_mode(lbl_kind, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(lbl_kind, 96);
+        lv_obj_set_style_text_font(lbl_kind, &ob_font_montserrat_fr_14, LV_PART_MAIN);
+        lv_obj_set_style_text_color(lbl_kind, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
+        lv_obj_align(lbl_kind, LV_ALIGN_TOP_LEFT, 50, 10);
+        s_tile_kinds[i] = lbl_kind;
+
+        lv_obj_t *lbl_meta = lv_label_create(btn);
+        lv_label_set_text(lbl_meta, "");
+        lv_label_set_long_mode(lbl_meta, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(lbl_meta, 96);
+        lv_obj_set_style_text_font(lbl_meta, &ob_font_montserrat_fr_14, LV_PART_MAIN);
+        lv_obj_set_style_text_color(lbl_meta, lv_color_hex(COL_TEXT_SECONDARY), LV_PART_MAIN);
+        lv_obj_align(lbl_meta, LV_ALIGN_TOP_LEFT, 50, 26);
+        s_tile_metas[i] = lbl_meta;
+
         lv_obj_t *lbl_top = lv_label_create(btn);
         lv_label_set_text(lbl_top, "");
         lv_label_set_long_mode(lbl_top, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(lbl_top, TILE_W - 28);
-        lv_obj_set_style_text_font(lbl_top, &lv_font_montserrat_20, LV_PART_MAIN);
-        lv_obj_set_style_text_color(lbl_top, lv_color_hex(COL_TEXT_SECONDARY), LV_PART_MAIN);
-        lv_obj_align(lbl_top, LV_ALIGN_TOP_LEFT, 14, 56);
+        lv_obj_set_width(lbl_top, 156);
+        lv_obj_set_height(lbl_top, 46);
+        lv_obj_set_style_text_font(lbl_top, &ob_font_montserrat_fr_16, LV_PART_MAIN);
+        lv_obj_set_style_text_color(lbl_top, lv_color_hex(COL_TEXT_PRIMARY), LV_PART_MAIN);
+        lv_obj_align(lbl_top, LV_ALIGN_TOP_LEFT, 12, 48);
 
-        lv_obj_t *lbl_bot = lv_label_create(btn);
+        lv_obj_t *pill = lv_obj_create(btn);
+        lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(pill, 12, 112);
+        lv_obj_set_size(pill, 156, 36);
+        lv_obj_set_style_radius(pill, 10, LV_PART_MAIN);
+        lv_obj_set_style_border_width(pill, 0, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(pill, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(pill, 0, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(COL_PANEL_RAISED), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, LV_PART_MAIN);
+        s_tile_pills[i] = pill;
+
+        lv_obj_t *lbl_bot = lv_label_create(pill);
         lv_label_set_text(lbl_bot, "");
         lv_label_set_long_mode(lbl_bot, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(lbl_bot, TILE_W - 28);
-        lv_obj_set_style_text_font(lbl_bot, &lv_font_montserrat_14, LV_PART_MAIN);
-        lv_obj_set_style_text_color(lbl_bot, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
-        lv_obj_align(lbl_bot, LV_ALIGN_TOP_LEFT, 14, 114);
+        lv_obj_set_width(lbl_bot, 144);
+        lv_obj_set_style_text_align(lbl_bot, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_text_font(lbl_bot, &ob_font_montserrat_fr_20, LV_PART_MAIN);
+        lv_obj_set_style_text_color(lbl_bot, lv_color_hex(COL_TEXT_SECONDARY), LV_PART_MAIN);
+        lv_obj_align(lbl_bot, LV_ALIGN_CENTER, 0, 0);
 
         lv_obj_add_event_cb(btn, tile_click_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
         lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
@@ -1333,12 +1740,22 @@ bool panel_ui_init(void) {
     s_status_lbl = lv_label_create(bot_bar);
     lv_label_set_text(s_status_lbl, "Prêt");
     lv_label_set_long_mode(s_status_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_status_lbl, PANEL_WIDTH - 40);
-    lv_obj_set_style_text_font(s_status_lbl, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_width(s_status_lbl, 596);
+    lv_obj_set_style_text_font(s_status_lbl, &ob_font_montserrat_fr_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_status_lbl, lv_color_hex(COL_TEXT_STATUS), LV_PART_MAIN);
-    lv_obj_align(s_status_lbl, LV_ALIGN_LEFT_MID, 20, 0);
+    lv_obj_set_pos(s_status_lbl, 16, 16);
+
+    s_sync_lbl = lv_label_create(bot_bar);
+    lv_label_set_text(s_sync_lbl, "MàJ --");
+    lv_label_set_long_mode(s_sync_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_sync_lbl, 160);
+    lv_obj_set_style_text_align(s_sync_lbl, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_sync_lbl, &ob_font_montserrat_fr_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_sync_lbl, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
+    lv_obj_set_pos(s_sync_lbl, 624, 18);
 
     build_extra_ui(scr, top_bar);
+    lv_timer_create(sync_timer_cb, 1000, NULL);
     /* The link-loss card must stay above tiles and the devices list. */
     if (s_notice_card) {
         lv_obj_move_foreground(s_notice_card);
@@ -1367,19 +1784,19 @@ void panel_ui_set_link_state(panel_link_state_t state) {
             pill_bg = COL_PILL_WARN_BG;
             break;
         case PANEL_LINK_CONNECTED:
-            text = via_wifi ? "Wi-Fi connecté" : "USB connecté";
+            text = via_wifi ? "Wi-Fi OK" : "USB OK";
             notice = "";
             col = COL_LINK_OK;
             pill_bg = COL_PILL_OK_BG;
             break;
         case PANEL_LINK_LOST:
-            text = "Liaison perdue";
+            text = "Hors ligne";
             notice = "Liaison avec OpenBridge perdue";
             col = COL_LINK_ERR;
             pill_bg = COL_PILL_ERR_BG;
             break;
         case PANEL_LINK_PSK_MISSING:
-            text = "Clé PSK absente";
+            text = "PSK abs.";
             notice = "Clé PSK absente";
             col = COL_LINK_ERR;
             pill_bg = COL_PILL_ERR_BG;
@@ -1475,7 +1892,7 @@ static int handle_panel_info(char *result_json, size_t cap) {
 
     int n = snprintf(result_json, cap,
                      "{\"model\":\"CrowPanel Advance 4.3\",\"width\":%d,\"height\":%d,"
-                     "\"touch\":true,\"max_tiles\":%d,\"max_devices\":%d,\"fw\":\"ob-crowpanel-0.3\","
+                     "\"touch\":true,\"max_tiles\":%d,\"max_devices\":%d,\"fw\":\"ob-crowpanel-0.4\","
                      "\"features\":[\"tiles\",\"status\",\"confirm\",\"devices\",\"audio\",\"wifi\"],"
                      "\"transport\":\"%s\",\"wifi_configured\":%s,\"wifi_ready\":%s,"
                      "\"wifi_ssid\":\"%s\",\"wifi_ip\":\"%s\",\"wifi_host\":\"%s\",\"wifi_port\":%u,"
@@ -1544,12 +1961,48 @@ static int handle_panel_set_tiles(const char *req_json, char *result_json, size_
         } else {
             t->state[0] = '\0';
         }
-
-        count++;
-        p = j_skip_value(p, 0);
-        if (!p) {
+        t->state_class = -1;
+        t->has_class = false;
+        t->controllable = true;
+        const char *obj_end_t = j_skip_value(p, 0);
+        if (!obj_end_t) {
             return -1;
         }
+        const char *kv = j_obj_find(p, "kind");
+        if (kv && !j_parse_string(kv, t->kind, PANEL_KIND_MAX, NULL)) {
+            return -1;
+        }
+        const char *mv = j_obj_find(p, "meta");
+        if (mv && !j_parse_string(mv, t->meta, PANEL_META_MAX, NULL)) {
+            return -1;
+        }
+        const char *cv = j_obj_find(p, "state_class");
+        if (cv) {
+            char cbuf[16];
+            if (!j_parse_string(cv, cbuf, sizeof(cbuf) - 1, NULL)) {
+                return -1;
+            }
+            int pc = parse_state_class(cbuf);
+            if (pc >= 0) {
+                t->state_class = (int8_t)pc;
+                t->has_class = true;
+            }
+        }
+        {
+            const char *cp = p;
+            while ((cp = strstr(cp, "\"controllable\"")) && cp < obj_end_t) {
+                const char *q = cp + strlen("\"controllable\"");
+                while (q < obj_end_t && (*q == ' ' || *q == ':')) q++;
+                if (obj_end_t - q >= 5 && strncmp(q, "false", 5) == 0) {
+                    t->controllable = false;
+                    break;
+                }
+                cp++;
+            }
+        }
+
+        count++;
+        p = obj_end_t;
         p = j_skip_ws(p);
         if (*p == ',') {
             p = j_skip_ws(p + 1);
@@ -1576,8 +2029,15 @@ static int handle_panel_set_tiles(const char *req_json, char *result_json, size_
         s_tiles[i] = parsed[i];
         lv_label_set_text(s_tile_lbls[i], s_tiles[i].label);
         lv_label_set_text(s_tile_states[i], s_tiles[i].state);
+        if (s_tile_kinds[i]) {
+            lv_label_set_text(s_tile_kinds[i], s_tiles[i].kind);
+        }
+        if (s_tile_metas[i]) {
+            lv_label_set_text(s_tile_metas[i], s_tiles[i].meta);
+        }
         apply_tile_style_locked(i);
     }
+    touch_sync();
     apply_view_locked();
     panel_ui_unlock();
 
@@ -1605,6 +2065,20 @@ static int handle_panel_set_state(const char *req_json, char *result_json, size_
     if (!stv || !j_parse_string(stv, state, PANEL_STATE_MAX, NULL)) {
         return -1;
     }
+    int cls_parsed = -1;
+    char meta_buf[PANEL_META_MAX + 1];
+    bool has_meta = false;
+    const char *cv = j_obj_find(params, "state_class");
+    if (cv) {
+        char cbuf[16];
+        if (j_parse_string(cv, cbuf, sizeof(cbuf) - 1, NULL)) {
+            cls_parsed = parse_state_class(cbuf);
+        }
+    }
+    const char *mv = j_obj_find(params, "meta");
+    if (mv && j_parse_string(mv, meta_buf, PANEL_META_MAX, NULL)) {
+        has_meta = true;
+    }
 
     if (!panel_ui_lock(-1)) {
         return -1;
@@ -1616,15 +2090,53 @@ static int handle_panel_set_state(const char *req_json, char *result_json, size_
             break;
         }
     }
-    if (found < 0) {
-        panel_ui_unlock();
+    if (found >= 0) {
+        strncpy(s_tiles[found].state, state, PANEL_STATE_MAX);
+        s_tiles[found].state[PANEL_STATE_MAX] = '\0';
+        if (cls_parsed >= 0) {
+            s_tiles[found].state_class = (int8_t)cls_parsed;
+            s_tiles[found].has_class = true;
+        } else {
+            /* No explicit class: drop any latched class (e.g. TC_BUSY from the tap interim)
+             * so the style reclassifies from the new text instead of staying frozen. */
+            s_tiles[found].state_class = -1;
+            s_tiles[found].has_class = false;
+        }
+        if (has_meta) {
+            strncpy(s_tiles[found].meta, meta_buf, PANEL_META_MAX);
+            s_tiles[found].meta[PANEL_META_MAX] = '\0';
+            if (s_tile_metas[found]) {
+                lv_label_set_text(s_tile_metas[found], s_tiles[found].meta);
+            }
+        }
+        lv_label_set_text(s_tile_states[found], s_tiles[found].state);
+        apply_tile_style_locked(found);
+        touch_sync();
+    }
+    /* Propagate to the devices row with the same id, if present. */
+    bool dev_found = false;
+    for (int di = 0; di < s_dev_count; di++) {
+        if (strcmp(s_devices[di].id, id) == 0) {
+            dev_found = true;
+            tile_class_t dc = cls_parsed >= 0 ? (tile_class_t)cls_parsed : classify_state(state);
+            const char *tok = dc == TC_ON ? "on" : dc == TC_OFF ? "off" : dc == TC_BUSY ? "busy"
+                              : dc == TC_ERROR ? "error" : dc == TC_UNKNOWN ? "unknown" : "info";
+            strncpy(s_devices[di].detail, state, PANEL_DEV_DETAIL_MAX);
+            s_devices[di].detail[PANEL_DEV_DETAIL_MAX] = '\0';
+            snprintf(s_devices[di].state, sizeof(s_devices[di].state), "%s", tok);
+            s_devices[di].state_class = (int8_t)dc;
+            s_devices[di].has_class = true;
+            if (s_dev_details[di]) {
+                lv_label_set_text(s_dev_details[di], s_devices[di].detail);
+            }
+            apply_device_row_locked(di);
+            break;
+        }
+    }
+    panel_ui_unlock();
+    if (found < 0 && !dev_found) {
         return -1;
     }
-    strncpy(s_tiles[found].state, state, PANEL_STATE_MAX);
-    s_tiles[found].state[PANEL_STATE_MAX] = '\0';
-    lv_label_set_text(s_tile_states[found], s_tiles[found].state);
-    apply_tile_style_locked(found);
-    panel_ui_unlock();
 
     int n = snprintf(result_json, cap, "{\"ok\":true}");
     return (n > 0 && (size_t)n < cap) ? 1 : -1;
@@ -1684,6 +2196,7 @@ static int handle_panel_poll(char *result_json, size_t cap) {
     if (n < 0 || (size_t)n >= cap - pos) {
         return -1;
     }
+    touch_sync();
     return 1;
 }
 
@@ -1830,7 +2343,8 @@ static int handle_panel_confirm_cancel(const char *req_json, char *result_json, 
 
 static bool valid_device_state(const char *s) {
     return strcmp(s, "online") == 0 || strcmp(s, "offline") == 0 || strcmp(s, "busy") == 0 ||
-           strcmp(s, "error") == 0 || strcmp(s, "unknown") == 0;
+           strcmp(s, "error") == 0 || strcmp(s, "unknown") == 0 || strcmp(s, "on") == 0 ||
+           strcmp(s, "off") == 0 || strcmp(s, "info") == 0;
 }
 
 static int handle_panel_set_devices(const char *req_json, char *result_json, size_t cap) {
@@ -1888,11 +2402,43 @@ static int handle_panel_set_devices(const char *req_json, char *result_json, siz
             if (!v || !j_parse_string(v, d->state, sizeof(d->state) - 1, NULL) || !valid_device_state(d->state)) {
                 return -1;
             }
-            count++;
-            p = j_skip_value(p, 0);
-            if (!p) {
+            d->state_class = -1;
+            d->has_class = false;
+            d->controllable = true;
+            const char *obj_end = j_skip_value(p, 0);
+            if (!obj_end) {
                 return -1;
             }
+            v = j_obj_find(p, "meta");
+            if (v && !j_parse_string(v, d->meta, PANEL_DEV_META_MAX, NULL)) {
+                return -1;
+            }
+            v = j_obj_find(p, "state_class");
+            if (v) {
+                char cbuf[16];
+                if (!j_parse_string(v, cbuf, sizeof(cbuf) - 1, NULL)) {
+                    return -1;
+                }
+                int pc = parse_state_class(cbuf);
+                if (pc >= 0) {
+                    d->state_class = (int8_t)pc;
+                    d->has_class = true;
+                }
+            }
+            {
+                const char *cp = p;
+                while ((cp = strstr(cp, "\"controllable\"")) && cp < obj_end) {
+                    const char *q = cp + strlen("\"controllable\"");
+                    while (q < obj_end && (*q == ' ' || *q == ':')) q++;
+                    if (obj_end - q >= 5 && strncmp(q, "false", 5) == 0) {
+                        d->controllable = false;
+                        break;
+                    }
+                    cp++;
+                }
+            }
+            count++;
+            p = obj_end;
             p = j_skip_ws(p);
             if (*p == ',') {
                 p = j_skip_ws(p + 1);
@@ -1915,39 +2461,10 @@ static int handle_panel_set_devices(const char *req_json, char *result_json, siz
     for (int i = 0; i < PANEL_MAX_DEVICES; i++) {
         if (i < count) {
             s_devices[i] = parsed[i];
-            tile_class_t cls = classify_state(s_devices[i].state);
-            uint32_t col = device_state_color(s_devices[i].state);
-            uint32_t pill_bg = COL_PANEL_RAISED;
-            uint32_t glyph_col = COL_TEXT_MUTED;
-            if (cls == TC_ON) {
-                pill_bg = COL_PILL_OK_BG;
-                glyph_col = COL_ACCENT;
-            } else if (cls == TC_BUSY) {
-                pill_bg = COL_PILL_WARN_BG;
-                glyph_col = COL_WARNING;
-            } else if (cls == TC_ERROR) {
-                pill_bg = COL_PILL_ERR_BG;
-                glyph_col = COL_ERROR;
-            }
-            lv_obj_set_style_bg_color(s_dev_dots[i], lv_color_hex(col), LV_PART_MAIN);
-            if (s_dev_rails[i]) {
-                lv_obj_set_style_bg_color(s_dev_rails[i], lv_color_hex(col), LV_PART_MAIN);
-            }
-            if (s_dev_pills[i]) {
-                lv_obj_set_style_bg_color(s_dev_pills[i], lv_color_hex(pill_bg), LV_PART_MAIN);
-            }
-            if (s_dev_pill_dots[i]) {
-                lv_obj_set_style_bg_color(s_dev_pill_dots[i], lv_color_hex(col), LV_PART_MAIN);
-            }
-            lv_obj_set_style_text_color(s_dev_details[i], lv_color_hex(col), LV_PART_MAIN);
-            glyph_type_t gt = glyph_for_text(s_devices[i].kind);
-            if (gt == GL_GENERIC) {
-                gt = glyph_for_text(s_devices[i].name);
-            }
-            build_glyph(s_dev_icons[i], gt, glyph_col, cls == TC_ON);
             lv_label_set_text(s_dev_names[i], s_devices[i].name);
             lv_label_set_text(s_dev_kinds[i], s_devices[i].kind);
             lv_label_set_text(s_dev_details[i], s_devices[i].detail);
+            apply_device_row_locked(i);
             lv_obj_remove_flag(s_dev_rows[i], LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_dev_rows[i], LV_OBJ_FLAG_HIDDEN);
@@ -1958,6 +2475,7 @@ static int handle_panel_set_devices(const char *req_json, char *result_json, siz
     } else {
         lv_obj_add_flag(s_dev_empty, LV_OBJ_FLAG_HIDDEN);
     }
+    touch_sync();
     apply_view_locked();
     panel_ui_unlock();
     int n = snprintf(result_json, cap, "{\"ok\":true,\"devices\":%d}", count);

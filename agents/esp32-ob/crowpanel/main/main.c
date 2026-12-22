@@ -18,6 +18,8 @@
 #include "driver/uart.h"
 #include "esp_attr.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
@@ -71,9 +73,13 @@ static const char *const k_ob_psk = NULL;
 #define PROTO_TASK_STACK      (40 * 1024)  /* ob_serve keeps ~30 KB of request/reply buffers */
 #define PROTO_TASK_PRIO       5
 
+static const char *const TAG = "ob_main";
 static ob_agent_t g_agent;
 static SemaphoreHandle_t s_sem_vsync = NULL;
 static esp_lcd_touch_handle_t s_touch_handle = NULL;
+static esp_err_t s_uart_init_err = ESP_ERR_INVALID_STATE;
+static StaticTask_t s_lvgl_tcb;
+static StaticTask_t s_proto_tcb;
 
 /* ---------- OpenBridge UART0 transport callbacks ---------- */
 
@@ -392,7 +398,8 @@ static esp_err_t board_uart_init(void) {
 static void proto_task(void *arg) {
     (void)arg;
 
-    if (board_uart_init() != ESP_OK) {
+    if (s_uart_init_err != ESP_OK) {
+        ESP_LOGE(TAG, "UART init failed: %s", esp_err_to_name(s_uart_init_err));
         panel_ui_show_notice("Init error", "UART init failed", "USB serial unavailable");
         for (;;) {
             vTaskDelay(pdMS_TO_TICKS(1000));
@@ -534,17 +541,71 @@ void app_main(void) {
         lv_indev_set_read_cb(indev, lvgl_touch_read_cb);
     }
 
-    panel_ui_init();
+    /* Wi-Fi must grab its static buffers before the UI allocates objects/fonts:
+     * with the v2 UI the internal heap was exhausted and esp_wifi_init failed
+     * with ESP_ERR_NO_MEM (panel never joined the network). */
+    bool wifi_ok = wifi_link_init();
+
+    /* Reserve mandatory internal-RAM resources BEFORE panel_ui_init() (largest
+     * block first to limit fragmentation), including the LVGL tick timer handle.
+     * Hold a temporary internal-RAM guard across panel_ui_init() so LVGL's malloc()
+     * spills to PSRAM instead of draining internal RAM to 0 (preventing wifi:mem fail
+     * and ESP_ERR_NO_MEM), while keeping 4 KiB free for panel_ui_init()'s own mutex. */
+    StackType_t *proto_stack = (k_ob_psk != NULL && k_ob_psk[0] != '\0')
+        ? heap_caps_malloc(PROTO_TASK_STACK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+        : NULL;
+    StackType_t *lvgl_stack = heap_caps_malloc(LVGL_TASK_STACK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_uart_init_err = board_uart_init();
 
     const esp_timer_create_args_t tick_args = {
         .callback = lvgl_tick_cb,
         .name = "lvgl_tick",
     };
     esp_timer_handle_t tick_timer = NULL;
-    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &tick_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer, LVGL_TICK_PERIOD_MS * 1000));
+    esp_err_t tick_err = esp_timer_create(&tick_args, &tick_timer);
 
-    if (xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL, LVGL_TASK_PRIO, NULL, 1) != pdPASS) {
+    const size_t ui_guard_target = 24 * 1024;
+    const size_t ui_init_margin = 4 * 1024;
+    void *ui_guard = NULL;
+    size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (largest_int > ui_init_margin) {
+        size_t guard_sz = largest_int - ui_init_margin;
+        if (guard_sz > ui_guard_target) {
+            guard_sz = ui_guard_target;
+        }
+        ui_guard = heap_caps_malloc(guard_sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+
+    panel_ui_init();
+    heap_caps_free(ui_guard);
+
+    if (!wifi_ok) {
+        panel_ui_set_status_text("Wi-Fi init failed; USB only");
+    }
+
+    if (tick_err != ESP_OK ||
+        (tick_err = esp_timer_start_periodic(tick_timer, LVGL_TICK_PERIOD_MS * 1000)) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start LVGL tick timer: %s (internal free=%u largest=%u)",
+                 esp_err_to_name(tick_err),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        if (tick_timer != NULL) {
+            (void)esp_timer_delete(tick_timer);
+        }
+        heap_caps_free(lvgl_stack);
+        heap_caps_free(proto_stack);
+        panel_ui_show_notice("Init error", "Failed to start UI timer", "Insufficient internal RAM");
+        return;
+    }
+
+    if (lvgl_stack == NULL ||
+        xTaskCreateStaticPinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL,
+                                      LVGL_TASK_PRIO, lvgl_stack, &s_lvgl_tcb, 1) == NULL) {
+        ESP_LOGE(TAG, "Failed to start UI task (internal free=%u largest=%u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        heap_caps_free(lvgl_stack);
+        heap_caps_free(proto_stack);
         panel_ui_show_notice("Init error", "Failed to start UI task", "Insufficient internal RAM");
         return;
     }
@@ -554,7 +615,13 @@ void app_main(void) {
         return;
     }
 
-    if (xTaskCreatePinnedToCore(proto_task, "ob_proto", PROTO_TASK_STACK, NULL, PROTO_TASK_PRIO, NULL, 0) != pdPASS) {
+    if (proto_stack == NULL ||
+        xTaskCreateStaticPinnedToCore(proto_task, "ob_proto", PROTO_TASK_STACK, NULL,
+                                      PROTO_TASK_PRIO, proto_stack, &s_proto_tcb, 0) == NULL) {
+        ESP_LOGE(TAG, "Failed to start proto task (internal free=%u largest=%u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        heap_caps_free(proto_stack);
         panel_ui_show_notice("Init error", "Failed to start proto task", "Insufficient internal RAM");
         return;
     }

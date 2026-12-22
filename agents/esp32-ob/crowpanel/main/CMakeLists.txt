@@ -1,7 +1,9 @@
 idf_component_register(
     SRCS "main.c" "panel_ui.c" "wifi_link.c" "wm_probe.c" "audio.c" "../../proto/obproto.cpp" "../../proto/sha256.cpp"
          "../../../../sealed_v5.c" "../../../../third_party/monocypher/monocypher.c"
-    INCLUDE_DIRS "." "../../proto" "../../../.." "../../../../third_party/monocypher"
+         "fonts/ob_font_montserrat_fr_14.c" "fonts/ob_font_montserrat_fr_16.c"
+         "fonts/ob_font_montserrat_fr_20.c" "fonts/ob_font_montserrat_fr_28.c"
+    INCLUDE_DIRS "." "fonts" "../../proto" "../../../.." "../../../../third_party/monocypher"
     REQUIRES esp_lcd esp_driver_uart esp_driver_i2c esp_driver_i2s esp_timer driver mbedtls
              nvs_flash esp_wifi esp_netif esp_event lwip
 )
