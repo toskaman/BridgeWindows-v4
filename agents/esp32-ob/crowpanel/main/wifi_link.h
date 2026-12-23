@@ -42,6 +42,10 @@ int wifi_link_connect_tcp(int timeout_ms);
 void wifi_link_disconnect_tcp(void);
 bool wifi_link_tcp_connected(void);
 
+int wifi_link_discover_candidates(int timeout_ms);
+void wifi_link_confirm_active_host(void);
+void wifi_link_report_tcp_failure(void);
+
 int wifi_link_read(void *ctx, unsigned char *buf, int len, int timeout_ms);
 int wifi_link_write(void *ctx, const unsigned char *buf, int len);
 

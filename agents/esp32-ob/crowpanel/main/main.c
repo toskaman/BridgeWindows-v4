@@ -493,6 +493,7 @@ static void proto_task(void *arg) {
             if (wifi_link_connect_tcp(2500) == 0) {
                 s_active_transport = OB_TRANSPORT_WIFI;
                 if (ob_handshake(&g_agent, OB_AGENT_ID, k_ob_psk) == 0) {
+                    wifi_link_confirm_active_host();
                     ever_connected = true;
                     panel_ui_set_link_state(PANEL_LINK_CONNECTED);
                     for (;;) {
@@ -501,6 +502,8 @@ static void proto_task(void *arg) {
                             break;
                         }
                     }
+                } else {
+                    wifi_link_report_tcp_failure();
                 }
                 wifi_link_disconnect_tcp();
             }

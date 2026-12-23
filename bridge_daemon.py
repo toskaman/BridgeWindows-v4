@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler
 # Import BridgeWindows engine and cluster primitives
 import bridge_mcp
 import bridge_cluster
+import lan_discovery
 
 HOST = "0.0.0.0"
 AGENT_PORT = 9876
@@ -210,6 +211,7 @@ def main():
     registry = bridge_cluster.InstanceRegistry(port=AGENT_PORT)
     stop_event = threading.Event()
     server = None
+    discovery = None
     try:
         print(f"Starting BridgeWindows Agent listener on {HOST}:{AGENT_PORT}...")
         bridge_mcp.bridge.host = HOST
@@ -217,6 +219,26 @@ def main():
         bridge_mcp.bridge.token = TOKEN
         bridge_mcp.bridge.require_sealed = os.environ.get('OPENBRIDGE_REQUIRE_SEALED') == '1'
         bridge_mcp.bridge.start_server()
+
+        if os.environ.get("OPENBRIDGE_DISABLE_LAN_DISCOVERY") != "1":
+            try:
+                server_id = lan_discovery.default_server_id(AGENT_PORT)
+                discovery = lan_discovery.LanDiscoveryResponder(
+                    agent_port=AGENT_PORT,
+                    server_id=server_id,
+                    version=BRIDGE_VERSION,
+                )
+                discovery.start()
+                print(
+                    f"LAN discovery UDP responder listening on 0.0.0.0:{lan_discovery.DISCOVERY_PORT} "
+                    f"(sid={server_id}, agent_port={AGENT_PORT})"
+                )
+            except OSError as e:
+                discovery = None
+                print(
+                    f"Warning: LAN discovery UDP responder unavailable on port {lan_discovery.DISCOVERY_PORT}: {e}",
+                    file=sys.stderr,
+                )
 
         server = bridge_cluster.ExclusiveThreadingHTTPServer(("127.0.0.1", DAEMON_PORT), DaemonHandler)
         server.daemon_threads = True
@@ -260,6 +282,8 @@ def main():
         pass
     finally:
         stop_event.set()
+        if discovery is not None:
+            discovery.stop()
         bridge_mcp.bridge.stop_server()
         if server is not None:
             server.server_close()
