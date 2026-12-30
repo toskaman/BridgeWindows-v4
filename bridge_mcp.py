@@ -44,6 +44,7 @@ MAX_CHUNK_RETRIES = 3              # Retry attempts per chunk on SHA-256 mismatc
 MAX_AGENTS_DEFAULT = 8             # simultaneous authenticated agents
 HANDSHAKE_TIMEOUT = 10.0           # seconds to complete mutual auth, else drop
 TAKEOVER_AFTER_S = 30.0             # silent seconds before a same-id handshake steals a ghost slot
+TAKEOVER_PROBE_S = 3.0              # time given to a silent agent to answer before its slot is taken
 MAX_PENDING_PER_AGENT = 64         # in-flight RPC cap per agent (fail-closed)
 AGENT_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')
 
@@ -491,12 +492,26 @@ class RemoteAgentBridge:
         A crashed agent can leave its TCP half-open (alive, frozen last_seen),
         rejecting the replacement handshake forever. Only a silent slot is
         stolen; a live duplicate is still rejected below.
+
+        last_seen only moves when the agent answers, so an idle agent, or one
+        running a long command, is silent too. It is asked first: stealing its
+        slot would lose the command in progress.
         """
         with self.lock:
             old = self.agents.get(agent_id)
             if old is None or not old.alive:
                 return False
-            if time.time() - old.last_seen < TAKEOVER_AFTER_S:
+            seen = old.last_seen
+            if time.time() - seen < TAKEOVER_AFTER_S:
+                return False
+        try:
+            self.send_rpc('sys.ping', timeout=TAKEOVER_PROBE_S, agent_id=agent_id)
+        except Exception as e:
+            sys.stderr.write(f"[BridgeServer] Agent '{agent_id}': liveness probe failed: {e}\n")
+        with self.lock:
+            if self.agents.get(agent_id) is not old or not old.alive:
+                return agent_id not in self.agents
+            if old.last_seen != seen:
                 return False
             old.alive = False
             try:

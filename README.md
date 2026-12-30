@@ -63,6 +63,19 @@ PSK and `--agent-id` are both required; the agent refuses to run without them (e
 `--selftest` checks SHA-256/HMAC against RFC 4231 vectors (identical output on all OSes).
 `--headless` disables the status window (Linux is always headless).
 
+### One agent per PC (supervisor)
+
+Two agents with the same id on one PC (one started at boot, one at logon) evict each other, and the command in
+progress is lost with `Agent '<id>' disconnected`. Measured on the W6 on 30 December 2026.
+
+- `client-lan/bridge-supervisor.ps1` runs as SYSTEM at boot and keeps one agent: the one of the user session, or a
+  SYSTEM agent as a backup when nobody is logged on. Pass the agent path with `-Exe`. It replaces a boot task that
+  starts the agent directly: disable that one. The logon task `BridgeClientLAN` stays.
+- The master now asks a silent agent (`sys.ping`, 3 s) before it gives its slot to a newcomer.
+- Tests: `python test_bridge_takeover.py` and `client-lan/test-supervisor.ps1`.
+- When a user logs on, the hand-over from the backup to the user agent still cuts the link once, for a few seconds.
+  A command sent through the bridge must therefore be safe to send again.
+
 ## Status window (Windows agent) + terminal orb (Linux)
 
 The agent shows a **voice-style presence orb**: a 3D particle sphere with a glowing

@@ -48,6 +48,28 @@ def run_tests():
 
     check("unknown id steals nothing", b2._takeover_stale("NOPE") is False)
 
+    # An idle but healthy agent is silent too: it must be asked before its slot is taken.
+    b3 = RemoteAgentBridge()
+    idle, idle_closed = ghost(TAKEOVER_AFTER_S + 30)
+    b3.agents["IDLE"] = idle
+    asked = []
+
+    def answers(method, params=None, timeout=60.0, agent_id=None):
+        asked.append((method, agent_id))
+        idle.last_seen = time.time()
+        return {"result": {}}
+
+    b3.send_rpc = answers
+    check("silent agent that answers keeps its slot", b3._takeover_stale("IDLE") is False)
+    check("it was asked once, by id", asked == [("sys.ping", "IDLE")])
+    check("its socket stays open", idle.alive is True and idle_closed == [])
+
+    b4 = RemoteAgentBridge()
+    dead, dead_closed = ghost(TAKEOVER_AFTER_S + 30)
+    b4.agents["DEAD"] = dead
+    b4.send_rpc = lambda *a, **k: {"error": {"code": -32008, "message": "timed out"}}
+    check("silent agent that does not answer is replaced", b4._takeover_stale("DEAD") is True and dead_closed == [True])
+
     print("====================================================")
     print("  Takeover: %d/%d Passed" % (passes, total))
     print("====================================================")
