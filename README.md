@@ -32,6 +32,19 @@ Remote operation bridge: the **master PC** administers **up to 8 Windows PCs sim
 
 Routing is explicit: with 2+ agents connected, any call without `agent=<id>` is rejected as ambiguous — never broadcast, never guessed. Single agent auto-routes.
 
+## Change the test key before real use
+
+> **The default key used during development is for tests only. Replace it before any real use**, and before opening the
+> bridge to a network you do not control. Anyone who knows the key can run commands on every connected PC.
+
+Use a new random key, for example `python -c "import secrets; print(secrets.token_urlsafe(32))"`, and never commit it.
+Change it everywhere at the same time, otherwise the agents can no longer connect:
+
+1. the master (`OPENBRIDGE_PSK`, or the MCP client configuration that starts `bridge_mcp.py`);
+2. every agent (`BRIDGE_PSK`), then restart it;
+3. the OpenBridge vault entry `windows-bridge-psk`, on each PC that runs OpenBridge;
+4. local test scripts that still contain the old key.
+
 ## Deploy an agent (each remote PC)
 
 Pick the binary for the PC from `agents/` (see matrix below), copy it over, then
