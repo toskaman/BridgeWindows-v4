@@ -401,7 +401,7 @@ static void proto_task(void *arg) {
 
     uart_write_bytes(V4_UART, "OB-DIAG proto start\r\n", 21);
     if (ob_selftest(emit_null, NULL) != 0) {
-        panel_ui_show_notice("Self-test failed", "Protocol self-test failed", "Halted");
+        panel_ui_show_notice("Echec auto-test", "Echec du protocole", "Arrete");
         for (;;) {
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
@@ -550,7 +550,7 @@ void app_main(void) {
     }
 
     if (k_ob_psk == NULL || k_ob_psk[0] == '\0') {
-        panel_ui_show_notice("PSK not set", "PSK not set", "Refusing to start: define -DOB_PSK at build time");
+        panel_ui_show_notice("Cle PSK absente", "Cle PSK absente", "Demarrage refuse : definissez -DOB_PSK au build");
         return;
     }
 

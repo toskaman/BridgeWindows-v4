@@ -130,6 +130,7 @@ static lv_obj_t *s_cf_count = NULL;
 static lv_timer_t *s_cf_timer = NULL;
 static bool s_cf_active = false;
 static int s_cf_remaining = 0;
+static lv_obj_t *s_lost_overlay = NULL;
 static char s_cf_id[PANEL_ID_MAX + 1];
 
 /* Buttons change colour when pressed and nothing else: no theme grow (Kconfig), no slide, and theme
@@ -490,6 +491,121 @@ static void evt_push(const char *id) {
 
 /* ---------- LVGL helpers (caller must hold s_lvgl_mux) ---------- */
 
+static void ui_append_str(char *dst, size_t cap, size_t *out, const char *rep) {
+    while (*rep && *out + 1 < cap) {
+        dst[(*out)++] = *rep++;
+    }
+}
+
+/* Fold UTF-8 (French accents, typographic punctuation, etc.) to printable ASCII
+ * because LVGL's built-in Montserrat 20/28 fonts only cover 0x20-0x7E. */
+static void ui_sanitize_ascii(char *dst, size_t cap, const char *src, bool allow_newline) {
+    if (!dst || cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t out = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && out + 1 < cap) {
+        unsigned char c = *p;
+        if (c >= 0x20 && c <= 0x7E) {
+            dst[out++] = (char)c;
+            p++;
+            continue;
+        }
+        if (c < 0x20 || c == 0x7F) {
+            if (allow_newline && c == '\n') {
+                dst[out++] = '\n';
+            } else if (c == '\r' && p[1] == '\n') {
+                /* skip CR in CRLF */
+            } else if (c == '\t' || c == '\r' || c == '\n') {
+                dst[out++] = ' ';
+            }
+            p++;
+            continue;
+        }
+
+        uint32_t cp = 0;
+        size_t seq = 1;
+        if ((c & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+            seq = 2;
+        } else if ((c & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+            seq = 3;
+        } else if ((c & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+                 ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+            seq = 4;
+        } else {
+            dst[out++] = '?';
+            p++;
+            continue;
+        }
+        p += seq;
+
+        const char *rep = NULL;
+        switch (cp) {
+            case 0x00A0: case 0x2009: case 0x202F: rep = " "; break;
+            case 0x00AB: case 0x00BB: case 0x201C: case 0x201D: case 0x201E: case 0x2033: rep = "\""; break;
+            case 0x2018: case 0x2019: case 0x201A: case 0x2032: rep = "'"; break;
+            case 0x2039: rep = "<"; break;
+            case 0x203A: rep = ">"; break;
+            case 0x00B0: rep = "deg"; break;
+            case 0x00B7: case 0x2022: case 0x2010: case 0x2011: case 0x2012:
+            case 0x2013: case 0x2014: case 0x2015: case 0x2212: rep = "-"; break;
+            case 0x2026: rep = "..."; break;
+            case 0x20AC: rep = "EUR"; break;
+            case 0x2190: rep = "<-"; break;
+            case 0x2192: rep = "->"; break;
+            case 0x00D7: rep = "x"; break;
+            case 0x00F7: rep = "/"; break;
+            case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5: rep = "A"; break;
+            case 0x00C6: rep = "AE"; break;
+            case 0x00C7: rep = "C"; break;
+            case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB: rep = "E"; break;
+            case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF: rep = "I"; break;
+            case 0x00D1: rep = "N"; break;
+            case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: case 0x00D8: rep = "O"; break;
+            case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC: rep = "U"; break;
+            case 0x00DD: case 0x0178: rep = "Y"; break;
+            case 0x00DF: rep = "ss"; break;
+            case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5: rep = "a"; break;
+            case 0x00E6: rep = "ae"; break;
+            case 0x00E7: rep = "c"; break;
+            case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB: rep = "e"; break;
+            case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF: rep = "i"; break;
+            case 0x00F1: rep = "n"; break;
+            case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: case 0x00F8: rep = "o"; break;
+            case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC: rep = "u"; break;
+            case 0x00FD: case 0x00FF: rep = "y"; break;
+            case 0x0152: rep = "OE"; break;
+            case 0x0153: rep = "oe"; break;
+            default:
+                if (cp >= 0x0300 && cp <= 0x036F) {
+                    rep = ""; /* drop combining diacritical marks (NFD accents) */
+                } else {
+                    rep = "?";
+                }
+                break;
+        }
+        ui_append_str(dst, cap, &out, rep);
+    }
+    dst[out] = '\0';
+}
+
+static void ui_set_label_ascii(lv_obj_t *lbl, const char *text, bool allow_newline) {
+    if (!lbl) {
+        return;
+    }
+    char clean[PANEL_CF_TEXT_MAX + 32];
+    ui_sanitize_ascii(clean, sizeof(clean), text, allow_newline);
+    lv_label_set_text(lbl, clean);
+}
+
 static void apply_tile_style_locked(int idx) {
     bool is_on = (strcmp(s_tiles[idx].state, "on") == 0);
     lv_obj_t *btn = s_tile_btns[idx];
@@ -535,8 +651,14 @@ static void apply_view_locked(void) {
     } else {
         lv_obj_add_flag(s_dev_list, LV_OBJ_FLAG_HIDDEN);
     }
-    lv_label_set_text(s_title_lbl, dev ? s_dev_title : s_tiles_title);
-    lv_label_set_text(s_view_btn_lbl, dev ? "Tiles" : "Devices");
+    ui_set_label_ascii(s_title_lbl, dev ? s_dev_title : s_tiles_title, false);
+    char view_buf[32];
+    if (dev) {
+        snprintf(view_buf, sizeof(view_buf), "Tuiles (%d)", s_tile_count);
+    } else {
+        snprintf(view_buf, sizeof(view_buf), "Appareils (%d)", s_dev_count);
+    }
+    lv_label_set_text(s_view_btn_lbl, view_buf);
 }
 
 static void view_btn_cb(lv_event_t *e) {
@@ -565,7 +687,7 @@ static void device_row_cb(lv_event_t *e) {
 
 static void confirm_update_count_locked(void) {
     char buf[40];
-    snprintf(buf, sizeof(buf), "Auto-reject in %d s", s_cf_remaining);
+    snprintf(buf, sizeof(buf), "Rejet automatique dans %d s", s_cf_remaining);
     lv_label_set_text(s_cf_count, buf);
 }
 
@@ -656,7 +778,7 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
     lv_obj_set_scroll_dir(s_dev_list, LV_DIR_VER);
 
     s_dev_empty = make_label(s_dev_list, &lv_font_montserrat_28, COL_TEXT_MUTED);
-    lv_label_set_text(s_dev_empty, "No devices");
+    lv_label_set_text(s_dev_empty, "Aucun appareil");
 
     for (int i = 0; i < PANEL_MAX_DEVICES; i++) {
         lv_obj_t *row = lv_button_create(s_dev_list);
@@ -739,12 +861,49 @@ static void build_extra_ui(lv_obj_t *scr, lv_obj_t *top_bar) {
     s_cf_count = make_label(card, &lv_font_montserrat_20, 0x64748B);
     lv_obj_align(s_cf_count, LV_ALIGN_BOTTOM_LEFT, 0, -86);
 
-    lv_obj_t *ok = make_dialog_button(card, "Approve", 0x16A34A, confirm_approve_cb);
+    lv_obj_t *ok = make_dialog_button(card, "Approuver", 0x16A34A, confirm_approve_cb);
     lv_obj_align(ok, LV_ALIGN_BOTTOM_LEFT, 20, 0);
-    lv_obj_t *no = make_dialog_button(card, "Reject", 0xDC2626, confirm_reject_cb);
+    lv_obj_t *no = make_dialog_button(card, "Refuser", 0xDC2626, confirm_reject_cb);
     lv_obj_align(no, LV_ALIGN_BOTTOM_RIGHT, -20, 0);
 
     lv_obj_add_flag(s_cf_overlay, LV_OBJ_FLAG_HIDDEN);
+
+    /* Lost-link modal on the top layer. Shown on PANEL_LINK_LOST and hidden again on
+     * reconnect by panel_ui_set_link_state; the proto loop keeps retrying behind it. */
+    s_lost_overlay = lv_obj_create(lv_layer_top());
+    lv_obj_remove_flag(s_lost_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_lost_overlay, LV_OBJ_FLAG_CLICKABLE);   /* swallow taps outside the card */
+    lv_obj_set_size(s_lost_overlay, PANEL_WIDTH, PANEL_HEIGHT);
+    lv_obj_set_pos(s_lost_overlay, 0, 0);
+    lv_obj_set_style_radius(s_lost_overlay, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_lost_overlay, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_lost_overlay, lv_color_hex(0x070B14), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_lost_overlay, LV_OPA_COVER, LV_PART_MAIN);
+
+    lv_obj_t *lost_card = lv_obj_create(s_lost_overlay);
+    lv_obj_remove_flag(lost_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(lost_card, 600, 260);
+    lv_obj_center(lost_card);
+    lv_obj_set_style_radius(lost_card, 16, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(lost_card, lv_color_hex(0x0F172A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(lost_card, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(lost_card, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(lost_card, lv_color_hex(0xEF4444), LV_PART_MAIN);
+    lv_obj_set_style_pad_all(lost_card, 20, LV_PART_MAIN);
+
+    lv_obj_t *lost_title = make_label(lost_card, &lv_font_montserrat_28, 0xFCA5A5);
+    lv_label_set_long_mode(lost_title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lost_title, 560);
+    lv_obj_align(lost_title, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_label_set_text(lost_title, "Liaison avec OpenBridge perdue");
+
+    lv_obj_t *lost_body = make_label(lost_card, &lv_font_montserrat_20, 0xE2E8F0);
+    lv_label_set_long_mode(lost_body, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lost_body, 560);
+    lv_obj_align(lost_body, LV_ALIGN_TOP_LEFT, 0, 52);
+    lv_label_set_text(lost_body, "Les commandes sont en attente. Reconnexion automatique en cours...");
+
+    lv_obj_add_flag(s_lost_overlay, LV_OBJ_FLAG_HIDDEN);
     s_cf_timer = lv_timer_create(confirm_timer_cb, 1000, NULL);
     lv_timer_pause(s_cf_timer);
 }
@@ -800,7 +959,7 @@ bool panel_ui_init(void) {
     lv_obj_align(s_title_lbl, LV_ALIGN_LEFT_MID, 20, 0);
 
     s_link_lbl = lv_label_create(top_bar);
-    lv_label_set_text(s_link_lbl, "waiting for bridge");
+    lv_label_set_text(s_link_lbl, "Connexion a OpenBridge...");
     lv_label_set_long_mode(s_link_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_link_lbl, 290);
     lv_obj_set_style_text_align(s_link_lbl, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
@@ -810,7 +969,7 @@ bool panel_ui_init(void) {
 
     /* Center placeholder/notice label (visible until tiles are loaded or on error) */
     s_notice_lbl = lv_label_create(scr);
-    lv_label_set_text(s_notice_lbl, "Waiting for bridge...");
+    lv_label_set_text(s_notice_lbl, "Connexion a OpenBridge...");
     lv_obj_set_style_text_font(s_notice_lbl, &lv_font_montserrat_28, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_notice_lbl, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
     lv_obj_align(s_notice_lbl, LV_ALIGN_CENTER, 0, 0);
@@ -880,7 +1039,7 @@ bool panel_ui_init(void) {
     lv_obj_set_style_pad_all(bot_bar, 0, LV_PART_MAIN);
 
     s_status_lbl = lv_label_create(bot_bar);
-    lv_label_set_text(s_status_lbl, "Ready");
+    lv_label_set_text(s_status_lbl, "Pret");
     lv_label_set_long_mode(s_status_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_status_lbl, PANEL_WIDTH - 40);
     lv_obj_set_style_text_font(s_status_lbl, &lv_font_montserrat_20, LV_PART_MAIN);
@@ -900,7 +1059,7 @@ void panel_ui_set_link_state(panel_link_state_t state) {
     bool via_wifi = wifi_link_tcp_connected();
 
     char link_buf[48];
-    const char *text = "waiting for bridge";
+    const char *text = "Connexion a OpenBridge...";
     uint32_t col = COL_LINK_WAIT;
     switch (state) {
         case PANEL_LINK_WAITING:
@@ -908,38 +1067,45 @@ void panel_ui_set_link_state(panel_link_state_t state) {
                 snprintf(link_buf, sizeof(link_buf), "Wi-Fi %s", wst.ip);
                 text = link_buf;
             } else {
-                text = "waiting for bridge";
+                text = "Connexion a OpenBridge...";
             }
             col = COL_LINK_WAIT;
             break;
         case PANEL_LINK_CONNECTED:
-            text = via_wifi ? "Wi-Fi connected" : "USB connected";
+            text = via_wifi ? "Wi-Fi OK" : "USB OK";
             col = COL_LINK_OK;
             break;
         case PANEL_LINK_LOST:
-            text = via_wifi ? "Wi-Fi lost" : "Link lost";
+            text = "Hors ligne";
             col = COL_LINK_ERR;
             break;
         case PANEL_LINK_PSK_MISSING:
-            text = "PSK not set";
+            text = "Cle PSK absente";
             col = COL_LINK_ERR;
             break;
     }
     lv_label_set_text(s_link_lbl, text);
     lv_obj_set_style_text_color(s_link_lbl, lv_color_hex(col), LV_PART_MAIN);
+    if (s_lost_overlay) {
+        if (state == PANEL_LINK_LOST) {
+            lv_obj_remove_flag(s_lost_overlay, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_lost_overlay, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
     if (state != PANEL_LINK_CONNECTED) {
         confirm_close_locked(NULL);   /* the master that asked is gone: no decision is reported */
     }
 
     if (s_tile_count == 0 && s_notice_lbl) {
         if (state == PANEL_LINK_CONNECTED) {
-            lv_label_set_text(s_notice_lbl, "Connected - waiting for tiles");
+            lv_label_set_text(s_notice_lbl, "Connexion...");
             lv_obj_set_style_text_color(s_notice_lbl, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
         } else if (state == PANEL_LINK_LOST) {
-            lv_label_set_text(s_notice_lbl, "Link lost - reconnecting...");
+            lv_label_set_text(s_notice_lbl, "Liaison avec OpenBridge perdue");
             lv_obj_set_style_text_color(s_notice_lbl, lv_color_hex(COL_LINK_ERR), LV_PART_MAIN);
         } else if (state == PANEL_LINK_WAITING) {
-            lv_label_set_text(s_notice_lbl, "Waiting for bridge...");
+            lv_label_set_text(s_notice_lbl, "Connexion a OpenBridge...");
             lv_obj_set_style_text_color(s_notice_lbl, lv_color_hex(COL_TEXT_MUTED), LV_PART_MAIN);
         }
     }
@@ -950,7 +1116,7 @@ void panel_ui_set_status_text(const char *text) {
     if (!text || !panel_ui_lock(-1)) {
         return;
     }
-    lv_label_set_text(s_status_lbl, text);
+    ui_set_label_ascii(s_status_lbl, text, false);
     panel_ui_unlock();
 }
 
@@ -967,16 +1133,16 @@ void panel_ui_show_notice(const char *title_state, const char *center_msg, const
     confirm_close_locked(NULL);
 
     if (title_state) {
-        lv_label_set_text(s_link_lbl, title_state);
+        ui_set_label_ascii(s_link_lbl, title_state, false);
         lv_obj_set_style_text_color(s_link_lbl, lv_color_hex(COL_LINK_ERR), LV_PART_MAIN);
     }
     if (center_msg) {
-        lv_label_set_text(s_notice_lbl, center_msg);
+        ui_set_label_ascii(s_notice_lbl, center_msg, true);
         lv_obj_set_style_text_color(s_notice_lbl, lv_color_hex(COL_LINK_ERR), LV_PART_MAIN);
         lv_obj_remove_flag(s_notice_lbl, LV_OBJ_FLAG_HIDDEN);
     }
     if (status_msg) {
-        lv_label_set_text(s_status_lbl, status_msg);
+        ui_set_label_ascii(s_status_lbl, status_msg, false);
     }
     panel_ui_unlock();
 }
@@ -1109,8 +1275,8 @@ static int handle_panel_set_tiles(const char *req_json, char *result_json, size_
     s_tile_count = count;
     for (int i = 0; i < count; i++) {
         s_tiles[i] = parsed[i];
-        lv_label_set_text(s_tile_lbls[i], s_tiles[i].label);
-        lv_label_set_text(s_tile_states[i], s_tiles[i].state);
+        ui_set_label_ascii(s_tile_lbls[i], s_tiles[i].label, false);
+        ui_set_label_ascii(s_tile_states[i], s_tiles[i].state, false);
         apply_tile_style_locked(i);
     }
     apply_view_locked();
@@ -1157,7 +1323,7 @@ static int handle_panel_set_state(const char *req_json, char *result_json, size_
     }
     strncpy(s_tiles[found].state, state, PANEL_STATE_MAX);
     s_tiles[found].state[PANEL_STATE_MAX] = '\0';
-    lv_label_set_text(s_tile_states[found], s_tiles[found].state);
+    ui_set_label_ascii(s_tile_states[found], s_tiles[found].state, false);
     apply_tile_style_locked(found);
     panel_ui_unlock();
 
@@ -1237,7 +1403,7 @@ static int handle_panel_status(const char *req_json, char *result_json, size_t c
     if (!panel_ui_lock(-1)) {
         return -1;
     }
-    lv_label_set_text(s_status_lbl, text);
+    ui_set_label_ascii(s_status_lbl, text, false);
     panel_ui_unlock();
 
     int n = snprintf(result_json, cap, "{\"ok\":true}");
@@ -1307,8 +1473,8 @@ static int handle_panel_confirm(const char *req_json, char *result_json, size_t 
         return (n > 0 && (size_t)n < cap) ? 1 : -1;
     }
     snprintf(s_cf_id, sizeof(s_cf_id), "%s", id);
-    lv_label_set_text(s_cf_title, title[0] ? title : "Approve this action?");
-    lv_label_set_text(s_cf_text, text);
+    ui_set_label_ascii(s_cf_title, title[0] ? title : "Approve this action?", false);
+    ui_set_label_ascii(s_cf_text, text, true);
     s_cf_remaining = timeout_s;
     confirm_update_count_locked();
     s_cf_active = true;
@@ -1434,9 +1600,9 @@ static int handle_panel_set_devices(const char *req_json, char *result_json, siz
             s_devices[i] = parsed[i];
             lv_obj_set_style_bg_color(s_dev_dots[i], lv_color_hex(device_state_color(s_devices[i].state)),
                                       LV_PART_MAIN);
-            lv_label_set_text(s_dev_names[i], s_devices[i].name);
-            lv_label_set_text(s_dev_kinds[i], s_devices[i].kind);
-            lv_label_set_text(s_dev_details[i], s_devices[i].detail);
+            ui_set_label_ascii(s_dev_names[i], s_devices[i].name, false);
+            ui_set_label_ascii(s_dev_kinds[i], s_devices[i].kind, false);
+            ui_set_label_ascii(s_dev_details[i], s_devices[i].detail, false);
             lv_obj_remove_flag(s_dev_rows[i], LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_dev_rows[i], LV_OBJ_FLAG_HIDDEN);
